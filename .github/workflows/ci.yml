@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Go Vet (amd64 & arm64)
+        run: |
+          go vet ./...
+          GOOS=linux GOARCH=amd64 go vet ./...
+          GOOS=linux GOARCH=arm64 go vet ./...
+      - name: Go Test (Race Detector)
+        run: go test -race -count=1 ./...
+      - name: Blind Eval Harness Self-Test
+        run: |
+          bash -n tools/blind_eval/capture_suite.sh
+          python3 tools/blind_eval/eval_classifier.py --self-test

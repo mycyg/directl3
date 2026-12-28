@@ -1,0 +1,30 @@
+{
+  "mode": "server",
+  "transport": "reality-std",
+  "listen_addrs": [":443", ":8443"],
+  "reality_private_key": "<output.private_key_hex from directl3 keygen>",
+  "reality_dest": "www.example.com:443",
+  "reality_server_names": ["www.example.com"],
+  "peers": [
+    {
+      "id": "peer-alpha",
+      "short_id": "<output.short_id_hex from directl3 keygen>",
+      "token_hex": "<output.token_hex from directl3 keygen>",
+      "assigned_ip": "10.88.17.2"
+    }
+  ],
+  "tun_name": "tun-dl3",
+  "tun_mtu": 1380,
+  "tun_cidr": "10.88.17.1/24",
+  "lanes": 5,
+  "bulk_cc": "bbr",
+  "handshake_coherent_bytes": 24576,
+  "handshake_coherent_ttl": "8s",
+  "tfc": {
+    "profile": "stealth-bucket",
+    "max_block": 1424,
+    "buckets": [256, 512, 1024, 1424]
+  },
+  "stats_interval": "10s",
+  "stats_file": "/tmp/directl3-stats.json"
+}
