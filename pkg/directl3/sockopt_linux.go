@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"log"
 	"net"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -80,8 +81,37 @@ func tuneTCPPlatform(tc *net.TCPConn, cfg SocketTuneConfig) {
 				0,
 			)
 			if errno != 0 {
-				log.Printf("lane %d: TCP_BRUTAL_PARAMS(%dMbps, gain=%d) failed: %v", cfg.LaneID, cfg.BrutalMbps, gain, errno)
+				log.Printf("lane %d: TCP_BRUTAL_PARAMS(%dMbps, gain=%d) failed: %v, falling back to bbr", cfg.LaneID, cfg.BrutalMbps, gain, errno)
+				_ = unix.SetsockoptString(ifd, unix.IPPROTO_TCP, unix.TCP_CONGESTION, "bbr")
 			}
 		}
 	})
+}
+
+func updateNotsentLowatPlatform(tc *net.TCPConn, lowat int) error {
+	raw, err := tc.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var sockErr error
+	if err := raw.Control(func(fd uintptr) {
+		sockErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, linuxTCPNotsentLowat, lowat)
+	}); err != nil {
+		return err
+	}
+	return sockErr
+}
+
+func readTCPCongestionPlatform(tc *net.TCPConn) string {
+	raw, err := tc.SyscallConn()
+	if err != nil {
+		return ""
+	}
+	var cc string
+	_ = raw.Control(func(fd uintptr) {
+		if s, err := unix.GetsockoptString(int(fd), unix.IPPROTO_TCP, unix.TCP_CONGESTION); err == nil {
+			cc = strings.TrimRight(s, "\x00")
+		}
+	})
+	return cc
 }

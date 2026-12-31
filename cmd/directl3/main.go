@@ -16,7 +16,7 @@ import (
 	dl3runtime "github.com/mycyg/directl3/pkg/directl3/runtime"
 )
 
-const version = "1.2.0"
+const version = "1.3.0"
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)

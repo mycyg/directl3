@@ -8,10 +8,30 @@ import (
 	"io"
 	"log"
 	"net"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
+
+var nextConnInstanceID atomic.Uint64
+
+// ReplaceReason identifies why a Make-Before-Break lane replacement was initiated.
+type ReplaceReason uint8
+
+const (
+	ReplaceLifecycle ReplaceReason = iota
+	ReplaceHighLoss
+	ReplaceWriteStall
+	ReplaceLatePong
+	ReplaceLowDelivery
+)
+
+func (r ReplaceReason) isSoft() bool {
+	return r != ReplaceLifecycle
+}
 
 type payloadQueue struct {
 	sessionID uint64
@@ -21,24 +41,32 @@ type payloadQueue struct {
 }
 
 type outboundPacket struct {
-	epoch      PacketEpoch
-	ticket     *list.Element
-	owner      *payloadQueue
-	subType    uint8
-	dedupID    uint16
-	data       []byte
-	enqueuedAt time.Time
-	retried    bool
-	dual       *dualRoute
-	copyIndex  int
-	immediate  bool
+	epoch              PacketEpoch
+	ticket             *list.Element
+	owner              *payloadQueue
+	subType            uint8
+	dedupID            uint16
+	data               []byte
+	enqueuedAt         time.Time
+	retried            bool
+	dual               *dualRoute
+	copyIndex          int
+	immediate          bool
+	isACK              bool
+	isControl          bool
+	suppressUniqueDrop bool
+	flowKey            FlowKey
+	flowHash           uint32
 }
 
 type laneConn struct {
-	tune         SocketTuneConfig
-	pathID       uint8
-	ready        atomic.Uint32
-	verification verificationProbe
+	connInstanceID     uint64
+	tune               SocketTuneConfig
+	layout             *PathLayout
+	pathID             uint8
+	ready              atomic.Uint32
+	negotiatedFeatures atomic.Uint32
+	verification       verificationProbe
 
 	onWriteError  func()
 	slot          *laneSlot
@@ -52,6 +80,21 @@ type laneConn struct {
 	ctrlPacker    *TFCPacker
 	createdAt     time.Time
 	rollTarget    RollTarget
+
+	tcpTracker     *TCPMetricsTracker
+	metrics        atomic.Pointer[LaneMetrics]
+	currentLowat   atomic.Int64
+	lastLowatAt    atomic.Int64
+	actualCC       atomic.Value // string
+	writeStartedAt atomic.Int64 // unix nanos while WriteBlock is in-flight
+	lastSampleAt   atomic.Int64 // unix nanos of last TCP_INFO sample
+	highLossSince  atomic.Int64 // unix nanos when >2% retrans & <40% delivery began
+	closeReason    atomic.Value // string (ReconnectReason*)
+
+	pathDeltaMu          sync.Mutex
+	hasPathDelta         bool
+	prevPathSegsOut      uint32
+	prevPathTotalRetrans uint32
 
 	txBytes    atomic.Int64
 	rxBytes    atomic.Int64
@@ -72,21 +115,187 @@ func newLaneConn(
 	connectIPMode bool,
 	rollTarget RollTarget,
 ) *laneConn {
+	instID := nextConnInstanceID.Add(1)
 	lc := &laneConn{
-		slot:          slot,
-		laneID:        slot.id,
-		peerID:        peerID,
-		sessionID:     sessionID,
-		entryName:     entryName,
-		connectIPMode: connectIPMode,
-		conn:          conn,
-		ctrlPacker:    slot.ctrlPacker,
-		createdAt:     time.Now(),
-		rollTarget:    rollTarget,
+		connInstanceID: instID,
+		slot:           slot,
+		laneID:         slot.id,
+		peerID:         peerID,
+		sessionID:      sessionID,
+		entryName:      entryName,
+		connectIPMode:  connectIPMode,
+		conn:           conn,
+		ctrlPacker:     slot.ctrlPacker,
+		createdAt:      time.Now(),
+		rollTarget:     rollTarget,
+		tcpTracker:     NewTCPMetricsTracker(instID),
 	}
 	lc.ready.Store(uint32(Authenticated))
 	lc.touch()
+	if conn != nil {
+		if cc := ReadTCPCongestion(conn.RawConn()); cc != "" {
+			lc.actualCC.Store(cc)
+		}
+	}
 	return lc
+}
+
+func (lc *laneConn) currentWriteAge(now time.Time) (bool, time.Duration) {
+	if lc == nil {
+		return false, 0
+	}
+	started := lc.writeStartedAt.Load()
+	if started == 0 {
+		return false, 0
+	}
+	age := now.Sub(time.Unix(0, started))
+	if age < 0 {
+		age = 0
+	}
+	return true, age
+}
+
+func (lc *laneConn) latestMetrics() *LaneMetrics {
+	if lc == nil {
+		return nil
+	}
+	return lc.metrics.Load()
+}
+
+func (lc *laneConn) actualCCName() string {
+	if lc == nil {
+		return ""
+	}
+	if v := lc.actualCC.Load(); v != nil {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+func (lc *laneConn) syncSocketTelemetry(tune SocketTuneConfig) {
+	if lc == nil || lc.conn == nil {
+		return
+	}
+	if lc.lastLowatAt.Load() == 0 {
+		lc.currentLowat.Store(int64(tune.EffectiveNotsentLowat()))
+	}
+	if cc := ReadTCPCongestion(lc.conn.RawConn()); cc != "" {
+		lc.actualCC.Store(cc)
+	}
+}
+
+func (lc *laneConn) setCloseReason(reason string) {
+	if lc == nil || reason == "" {
+		return
+	}
+	if lc.closeReason.Load() == nil {
+		lc.closeReason.Store(reason)
+	}
+}
+
+func (lc *laneConn) takeCloseReason(fallback string) string {
+	if lc != nil {
+		if v := lc.closeReason.Load(); v != nil {
+			if s, ok := v.(string); ok && s != "" {
+				return s
+			}
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return ReconnectReasonOther
+}
+
+func (lc *laneConn) peekPathRetransDelta(s TCPSample) (dSegs, dRetrans uint64) {
+	if lc == nil || !s.Valid {
+		return 0, 0
+	}
+	lc.pathDeltaMu.Lock()
+	defer lc.pathDeltaMu.Unlock()
+	if !lc.hasPathDelta {
+		return 0, 0
+	}
+	return uint64(deltaUint32(lc.prevPathSegsOut, s.DataSegsOut)), uint64(deltaUint32(lc.prevPathTotalRetrans, s.TotalRetrans))
+}
+
+func (lc *laneConn) consumePathRetransDelta(s TCPSample) (dSegs, dRetrans uint64) {
+	if lc == nil || !s.Valid {
+		return 0, 0
+	}
+	lc.pathDeltaMu.Lock()
+	defer lc.pathDeltaMu.Unlock()
+	if !lc.hasPathDelta {
+		lc.hasPathDelta = true
+		lc.prevPathSegsOut = s.DataSegsOut
+		lc.prevPathTotalRetrans = s.TotalRetrans
+		return 0, 0
+	}
+	dSegs = uint64(deltaUint32(lc.prevPathSegsOut, s.DataSegsOut))
+	dRetrans = uint64(deltaUint32(lc.prevPathTotalRetrans, s.TotalRetrans))
+	lc.prevPathSegsOut = s.DataSegsOut
+	lc.prevPathTotalRetrans = s.TotalRetrans
+	return dSegs, dRetrans
+}
+
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func classifyConnError(err error, isWrite bool) (reconnReason, framingReason string) {
+	if err == nil {
+		return ReconnectReasonOther, FramingErrorReasonOther
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return ReconnectReasonPeerClose, FramingErrorReasonEOF
+	}
+	if isTimeoutErr(err) {
+		if isWrite {
+			return ReconnectReasonWriteTimeout, FramingErrorReasonTimeout
+		}
+		return ReconnectReasonReadTimeout, FramingErrorReasonTimeout
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNABORTED) {
+		return ReconnectReasonTCPReset, FramingErrorReasonReset
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "connection reset") || strings.Contains(msg, "broken pipe") || strings.Contains(msg, "connection aborted"):
+		return ReconnectReasonTCPReset, FramingErrorReasonReset
+	case strings.Contains(msg, "tls:") || strings.Contains(msg, "cipher:") || strings.Contains(msg, "message authentication") || strings.Contains(msg, "decrypt"):
+		return ReconnectReasonTLSRead, FramingErrorReasonTLS
+	case strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline"):
+		if isWrite {
+			return ReconnectReasonWriteTimeout, FramingErrorReasonTimeout
+		}
+		return ReconnectReasonReadTimeout, FramingErrorReasonTimeout
+	default:
+		return ReconnectReasonOther, FramingErrorReasonOther
+	}
+}
+
+func effectiveWriteTimeout(cfg HealthConfig, isControl bool) time.Duration {
+	if isControl {
+		to := cfg.EffectiveControlWriteTimeout()
+		if !cfg.AdaptivePongTimeout && cfg.PongTimeout > 0 && cfg.PongTimeout < time.Second && cfg.ControlWriteTimeout == DefaultControlWriteTimeout {
+			return cfg.PongTimeout
+		}
+		return to
+	}
+	to := cfg.EffectiveDataWriteTimeout()
+	if !cfg.AdaptivePongTimeout && cfg.PongTimeout > 0 && cfg.PongTimeout < time.Second && cfg.DataWriteTimeout == DefaultDataWriteTimeout {
+		return cfg.PongTimeout
+	}
+	return to
 }
 
 func (lc *laneConn) touch() {
@@ -115,8 +324,10 @@ func (lc *laneConn) writeBlock(b shapedBlock) (n int, err error) {
 		lc.writeMu.Unlock()
 		return 0, nil
 	}
-	timeout := s.health.cfg.PongTimeout
+	isControlBlock := b.probeSeq != 0 || (b.owner == nil && !chaff)
+	timeout := effectiveWriteTimeout(s.health.cfg, isControlBlock)
 	defer func() {
+		lc.writeStartedAt.Store(0)
 		elapsed := time.Since(requested)
 		s.mu.Lock()
 		if s.active.Load() == lc {
@@ -124,6 +335,13 @@ func (lc *laneConn) writeBlock(b shapedBlock) (n int, err error) {
 		}
 		s.mu.Unlock()
 		if err != nil {
+			reconnReason, _ := classifyConnError(err, true)
+			lc.setCloseReason(reconnReason)
+			if isTimeoutErr(err) {
+				if st := s.engineStats(); st != nil {
+					st.WriteTimeouts.Add(1)
+				}
+			}
 			lc.Close()
 		}
 		lc.writeMu.Unlock()
@@ -178,7 +396,9 @@ func (lc *laneConn) writeBlock(b shapedBlock) (n int, err error) {
 		}
 		s.mu.Unlock()
 	}
+	lc.writeStartedAt.Store(time.Now().UnixNano())
 	n, err = lc.conn.WriteBlock(b.data)
+	lc.writeStartedAt.Store(0)
 	if err != nil {
 		return 0, err
 	}
@@ -243,21 +463,34 @@ type laneSlot struct {
 	client    *Engine
 	peer      *PeerContext
 
-	mu           *sync.Mutex // shared with sessionMu on the server
-	queue        atomic.Pointer[payloadQueue]
-	writeBlocked atomic.Int64
-	id           int
-	isBulk       bool
-	sendCh       chan outboundPacket
-	active       atomic.Pointer[laneConn]
-	rolling      atomic.Bool
-	reconnectCh  chan struct{}
-	readyCh      chan struct{}
-	health       *LaneHealth
-	shaper       *TFCShaper
-	ctrlPacker   *TFCPacker
-	txBytes      atomic.Int64
-	rxBytes      atomic.Int64
+	mu               *sync.Mutex // shared with sessionMu on the server
+	queue            atomic.Pointer[payloadQueue]
+	writeBlocked     atomic.Int64
+	id               int
+	isBulk           bool
+	dynamicRole      atomic.Uint32 // optional atomic LaneRole override for server dual-layout sessions
+	sendCh           chan outboundPacket
+	ackCh            chan outboundPacket
+	fairQ            *FlowFairQueue
+	fairNotifyCh     chan struct{}
+	writeLoopRunning atomic.Bool
+	budgetRevision   atomic.Uint32
+	active           atomic.Pointer[laneConn]
+	rolling          atomic.Bool
+	reconnectCh      chan struct{}
+	readyCh          chan struct{}
+	health           *LaneHealth
+	shaper           *TFCShaper
+	ctrlPacker       *TFCPacker
+	txBytes          atomic.Int64
+	rxBytes          atomic.Int64
+
+	// Lightweight 10s rolling expansion ratio window for Adaptive Gap Chaff pressure.
+	expMu        sync.Mutex
+	expWinAt     time.Time
+	expWinPay    uint64
+	expWinWire   uint64
+	expLastRatio float64
 
 	// Fragment-chain affinity: pins multi-block AGGFRAG packets (e.g. 1380B MTU
 	// split across 1360B TFC blocks) onto the originating laneConn across MBB rolls
@@ -267,6 +500,110 @@ type laneSlot struct {
 	txFragBroken bool
 }
 
+func (s *laneSlot) engineStats() *Stats {
+	if s.client != nil {
+		return s.client.stats
+	}
+	if s.peer != nil && s.peer.engine != nil {
+		return s.peer.engine.stats
+	}
+	return nil
+}
+
+func (s *laneSlot) hasOpenTxFrag() bool {
+	s.txFragMu.Lock()
+	open := s.txFragConn != nil
+	s.txFragMu.Unlock()
+	return open
+}
+
+func (s *laneSlot) fairQLen() int {
+	if s.fairQ == nil {
+		return 0
+	}
+	return s.fairQ.Len()
+}
+
+func (s *laneSlot) popFair() (outboundPacket, bool) {
+	if s.fairQ == nil {
+		return outboundPacket{}, false
+	}
+	item, ok := s.fairQ.Dequeue()
+	if !ok {
+		return outboundPacket{}, false
+	}
+	pkt, ok := item.Meta.(outboundPacket)
+	return pkt, ok
+}
+
+func (s *laneSlot) recentExpansionRatio(now time.Time) float64 {
+	if s.shaper == nil {
+		return 0
+	}
+	snap := s.shaper.StatsSnapshot()
+	wire := snap.TotalWireBytes()
+	pay := snap.PayloadBytes
+
+	s.expMu.Lock()
+	defer s.expMu.Unlock()
+	if s.expWinAt.IsZero() {
+		s.expWinAt = now
+		s.expWinPay = pay
+		s.expWinWire = wire
+		return 0
+	}
+	dPay := deltaUint64(s.expWinPay, pay)
+	dWire := deltaUint64(s.expWinWire, wire)
+	if now.Sub(s.expWinAt) >= 10*time.Second {
+		if dPay >= 16*1024 {
+			s.expLastRatio = float64(dWire) / float64(dPay)
+		} else {
+			s.expLastRatio = 0
+		}
+		s.expWinAt = now
+		s.expWinPay = pay
+		s.expWinWire = wire
+		return s.expLastRatio
+	}
+	if dPay >= 16*1024 {
+		return float64(dWire) / float64(dPay)
+	}
+	return s.expLastRatio
+}
+
+func (s *laneSlot) pressureSnapshot() ShaperPressure {
+	now := time.Now()
+	lc := s.active.Load()
+	p := ShaperPressure{
+		Draining:         lc == nil || lc.draining.Load(),
+		SendQueuePending: len(s.sendCh) + len(s.ackCh) + s.fairQLen(),
+		OldestQueueWait:  time.Duration(s.queue.Load().oldestWaitMs(now) * float64(time.Millisecond)),
+		ExpansionRatio:   s.recentExpansionRatio(now),
+	}
+	if m := lc.latestMetrics(); m != nil && m.Sample.Valid {
+		p.RetransRatio = m.RetransRatio
+		p.KernelQueueDelay = m.KernelQueueDelay
+		p.Stalled = m.Stalled
+	}
+	if lc != nil {
+		if inFlight, age := lc.currentWriteAge(now); inFlight && age >= 200*time.Millisecond {
+			p.Stalled = true
+		}
+	}
+	if s.client != nil {
+		if s.client.layered() && s.client.sendPath.Load() == 0 {
+			p.PathSwitching = true
+		}
+		if lc != nil && lc.pathID != 0 && s.client.pathQuality != nil {
+			if q, ok := s.client.pathQuality.Snapshot(lc.pathID); ok {
+				p.PathSuspect = q.State == PathSuspect
+				p.PathSoftDegraded = q.State == PathSoftDegraded
+			}
+		}
+	}
+	return p
+}
+
 func newLaneSlot(
 	id int,
 	cfg Config,
@@ -274,9 +611,21 @@ func newLaneSlot(
 	emitBuilder func(*laneSlot) func(shapedBlock) error,
 ) (*laneSlot, error) {
 	isBulk := cfg.laneRole(id, cfg.layout != nil) == RoleBulk
-	qCap := cfg.ExpressQueueCap
-	if isBulk {
-		qCap = cfg.BulkQueueCap
+	canBeBulk := isBulk
+	canBeExpress := !isBulk
+	if cfg.compatLayoutV1 != nil && id >= 0 && id < len(cfg.compatLayoutV1.Lanes) {
+		if cfg.compatLayoutV1.Lanes[id].Role == RoleBulk {
+			canBeBulk = true
+		} else {
+			canBeExpress = true
+		}
+	}
+	qCap := cfg.BulkQueueCap
+	if canBeExpress && cfg.ExpressQueueCap > qCap {
+		qCap = cfg.ExpressQueueCap
+	}
+	if !canBeBulk {
+		qCap = cfg.ExpressQueueCap
 	}
 	health, err := NewLaneHealth(id, cfg.Health)
 	if err != nil {
@@ -285,19 +634,32 @@ func newLaneSlot(
 	health.asyncProbe = true
 	health.noProbes = connectIPMode
 	slot := &laneSlot{
-		mu:          new(sync.Mutex),
-		id:          id,
-		isBulk:      isBulk,
-		sendCh:      make(chan outboundPacket, qCap),
-		reconnectCh: make(chan struct{}, 1),
-		readyCh:     make(chan struct{}, 1),
-		health:      health,
+		mu:           new(sync.Mutex),
+		id:           id,
+		isBulk:       isBulk,
+		sendCh:       make(chan outboundPacket, qCap),
+		ackCh:        make(chan outboundPacket, DefaultTFCACKQueueCap),
+		fairNotifyCh: make(chan struct{}, 1),
+		reconnectCh:  make(chan struct{}, 1),
+		readyCh:      make(chan struct{}, 1),
+		health:       health,
+	}
+	if canBeBulk {
+		hardBytes := max(128*1024, cfg.BulkQueueCap*max(cfg.TunMTU, DefaultTunMTU))
+		slot.fairQ = NewFlowFairQueue(FlowFairQueueConfig{
+			QuantumBytes:  2 * max(cfg.TunMTU, DefaultTunMTU),
+			HardByteCap:   hardBytes,
+			HardPacketCap: cfg.BulkQueueCap,
+		})
 	}
 	slot.queue.Store(&payloadQueue{})
 	if !connectIPMode {
 		shaper, err := newShaper(cfg.TFC, emitBuilder(slot))
 		if err != nil {
 			return nil, err
+		}
+		if cfg.TFC.AdaptiveGapChaff {
+			shaper.SetPressureFunc(slot.pressureSnapshot)
 		}
 		ctrlPacker, err := NewTFCPacker(cfg.TFC, shaper.Stats())
 		if err != nil {
@@ -359,21 +721,29 @@ func (s *laneSlot) disconnect(lc *laneConn) bool {
 }
 
 func (s *laneSlot) disconnectLocked(lc *laneConn) bool {
+	cur := s.active.Load()
+	if cur == nil || cur != lc || cur.connInstanceID != lc.connInstanceID {
+		return false
+	}
 	if !s.active.CompareAndSwap(lc, nil) {
 		return false
 	}
+	now := time.Now()
 	s.health.OnDisconnected()
 	if s.client != nil {
+		s.client.removeLaneFromBlockBudget(lc.pathID, s.id, now)
 		if lc.pathID == s.client.path.ActivePathID {
 			s.client.warm.stableSince = time.Time{}
 			s.client.warm.queueSince[s.id] = time.Time{}
 		}
 		s.client.lostPathLocked()
+	} else if s.peer != nil {
+		s.peer.removeLaneFromBlockBudgetLocked(lc.pathID, s.id, now)
 	}
 	if s.shaper != nil {
 		s.shaper.SetDormant(true)
 	}
-	s.refreshLocked(time.Now())
+	s.refreshLocked(now)
 	return true
 }
 
@@ -397,16 +767,22 @@ func (s *laneSlot) evaluate(now time.Time) (*laneConn, HealthAction) {
 	}
 	s.health.sojourn.endInterval(s.queue.Load().pending.Load() == 0)
 	act := s.health.Evaluate(now)
-	if s.client != nil && act.Reason == "pong_timeout_retry" {
-		w := &s.client.warm
-		if w.checking == lc {
-			w.checking = nil
+	isTimeoutReason := act.Reason == "pong_timeout_retry" || act.Reason == "pong_timeout_blackholed" || act.Reason == "pong_timeout_tcp_progress_soft_replace"
+	if s.client != nil && isTimeoutReason {
+		if s.client.pathQuality != nil && lc.pathID != 0 {
+			s.client.pathQuality.RecordProbeFailure(lc.pathID, now)
 		}
-		if w.forced == lc {
-			w.forced = nil
+		if act.Reason == "pong_timeout_retry" || act.Reason == "pong_timeout_tcp_progress_soft_replace" {
+			w := &s.client.warm
+			if w.checking == lc {
+				w.checking = nil
+			}
+			if w.forced == lc {
+				w.forced = nil
+			}
 		}
 	}
-	if s.client != nil && s.client.warm.review == lc && act.Reason == "pong_timeout_retry" {
+	if s.client != nil && s.client.warm.review == lc && (act.Reason == "pong_timeout_retry" || act.Reason == "pong_timeout_tcp_progress_soft_replace") {
 		// Ping #2 may succeed before the next controller tick. The review
 		// already timed out, so request the fallback while owning pathMu.
 		s.client.warm.review = nil
@@ -501,10 +877,15 @@ func (s *laneSlot) snapshot(now time.Time) LaneStatsSnapshot {
 		}
 		lastRxAgeMs = age
 	}
-	return LaneStatsSnapshot{
+	writeBlockedNs := s.writeBlocked.Load()
+	lc := s.active.Load()
+	if inFlight, age := lc.currentWriteAge(now); inFlight && int64(age) > writeBlockedNs {
+		writeBlockedNs = int64(age)
+	}
+	sn := LaneStatsSnapshot{
 		LaneID:              s.id,
 		LatePongs:           h.LatePongs,
-		WriteBlockedMs:      float64(s.writeBlocked.Load()) / float64(time.Millisecond),
+		WriteBlockedMs:      float64(writeBlockedNs) / float64(time.Millisecond),
 		PendingPayloadBytes: s.queue.Load().pending.Load(),
 		State:               h.StateName,
 		RTTMs:               h.RTTMs,
@@ -517,6 +898,10 @@ func (s *laneSlot) snapshot(now time.Time) LaneStatsSnapshot {
 		PongsReceived:       h.PongsReceived,
 		BlackholeCount:      h.BlackholeCount,
 	}
+	if lc != nil {
+		PopulateLaneMetrics(&sn, lc.connInstanceID, lc.latestMetrics(), lc.actualCCName())
+	}
+	return sn
 }
 
 // EngineDeps injects decoupled transport and multi-peer auth dependencies into Engine.
@@ -524,6 +909,8 @@ type EngineDeps struct {
 	ClientTransport TransportClient
 	ServerTransport TransportServer
 	PeerStore       *PeerStore
+	// ReadTCPSample optionally overrides kernel TCP_INFO sampling (defaults to ReadTCPSample).
+	ReadTCPSample func(conn net.Conn) (TCPSample, error)
 }
 
 // Engine runs either a DirectL3 v1.0 Client (with EntryManager, DormantController,
@@ -551,6 +938,7 @@ type Engine struct {
 	serverTransport TransportServer
 	peerStore       *PeerStore
 	peerTable       *PeerTable
+	readTCPSample   func(net.Conn) (TCPSample, error)
 
 	// Client-side state.
 	clientToken [32]byte
@@ -559,10 +947,24 @@ type Engine struct {
 	dedupSeq    atomic.Uint32
 	lanes       []*laneSlot
 	datagramRoutes
-	flowPin   *FlowCoherencyTable
-	entryMgr  *EntryManager
-	lifecycle *LaneLifecycle
-	dormant   *DormantController
+	flowPin               *FlowCoherencyTable
+	flowSched             *FlowMigrationEvaluator
+	dupTracker            *DupACKTracker
+	pathQuality           *PathQualityTracker
+	budgetMu              sync.Mutex
+	blockBudgets          map[uint8]*PathBlockBudget
+	softReplacing         [5]atomic.Bool
+	softReplaceLast       [5]atomic.Int64
+	lastPathQualitySample atomic.Int64
+	negotiatedFeatures    atomic.Uint32
+	lastTelemetrySeq      [MaxPathsV13 + 1]uint32
+	probeMu               sync.Mutex
+	nextProbeID           atomic.Uint32
+	activeProbe           *clientCapacityProbe
+	probeHistory          [MaxPathsV13 + 1]capacityProbeOutcome
+	entryMgr              *EntryManager
+	lifecycle             *LaneLifecycle
+	dormant               *DormantController
 
 	wakeMu     sync.Mutex
 	wakeCondCh chan struct{}
@@ -586,6 +988,11 @@ func NewEngine(cfg Config, tun TunDevice, deps EngineDeps) (*Engine, error) {
 		return nil, err
 	}
 
+	readSampleFn := deps.ReadTCPSample
+	if readSampleFn == nil {
+		readSampleFn = ReadTCPSample
+	}
+
 	e := &Engine{
 		cfg:             cfg,
 		tun:             tun,
@@ -593,6 +1000,7 @@ func NewEngine(cfg Config, tun TunDevice, deps EngineDeps) (*Engine, error) {
 		clientTransport: deps.ClientTransport,
 		serverTransport: deps.ServerTransport,
 		peerStore:       deps.PeerStore,
+		readTCPSample:   readSampleFn,
 		trackedConn:     make(map[*laneConn]struct{}),
 		wakeCondCh:      make(chan struct{}),
 		pathWake:        make(chan struct{}, 1),
@@ -645,6 +1053,10 @@ func NewEngine(cfg Config, tun TunDevice, deps EngineDeps) (*Engine, error) {
 	e.lifecycle = lifecycle
 	e.dormant = dormant
 	e.flowPin = NewFlowCoherencyTable(cfg.HandshakeCoherentBytes, cfg.HandshakeCoherentTTL.Duration())
+	e.flowSched = NewFlowMigrationEvaluator(cfg.FlowSchedule.ToFlowScheduleConfig())
+	e.dupTracker = NewDupACKTracker(DefaultDupACKTrackerCapacity)
+	e.pathQuality = NewPathQualityTracker(pathQualityConfigFromFailover(cfg.EntryFailover))
+	e.blockBudgets = make(map[uint8]*PathBlockBudget)
 
 	isConnectIP := e.isConnectIP()
 	e.lanes = make([]*laneSlot, cfg.Lanes)
@@ -786,12 +1198,24 @@ func (e *Engine) Snapshot() StatsSnapshot {
 	sn := e.stats.BaseSnapshot(e.cfg.Mode, e.cfg.Transport, e.cfg.Lanes)
 
 	if e.cfg.Mode == ModeServer && e.peerTable != nil {
+		if e.cfg.layout != nil {
+			sn.ActiveLayoutVersion = e.cfg.layout.Version
+		}
 		peers, maxP95, pay, chaff, ctrl, hdr := e.peerTable.Snapshots(now)
 		sn.Peers = peers
 		for _, p := range peers {
+			sn.NegotiatedFeatures |= p.NegotiatedFeatures
 			for _, l := range p.Lanes {
 				sn.LatePongs += l.LatePongs
 			}
+			sn.AlignedBlocks += p.AlignedBlocks
+			sn.OversizePreservedBlocks += p.OversizePreservedBlocks
+			sn.FragmentedIPPackets += p.FragmentedIPPackets
+			sn.PaddingBytes += p.PaddingBytes
+			sn.GapChaffBytes += p.GapChaffBytes
+			sn.GapSuppressedCongestion += p.GapSuppressedCongestion
+			sn.GapSuppressedLoss += p.GapSuppressedLoss
+			sn.GapSuppressedBudget += p.GapSuppressedBudget
 		}
 		sn.QueueSojournP95Ms = maxP95
 		sn.TFCPayloadBytes = pay
@@ -809,6 +1233,27 @@ func (e *Engine) Snapshot() StatsSnapshot {
 	}
 
 	// Client snapshot.
+	sn.NegotiatedFeatures = e.negotiatedFeatures.Load()
+	if e.layered() && e.cfg.layout != nil {
+		sn.ActiveLayoutVersion = e.cfg.layout.Version
+		e.pathMu.Lock()
+		if e.useLanePlan() {
+			plan := e.currentLanePlanLocked()
+			sn.SteadyLaneTarget = plan.TotalSteadyDesired
+			sn.HotPathID = plan.HotPathID
+		} else {
+			sn.HotPathID = e.warm.hotPathID
+			if sn.HotPathID == 0 && e.entryMgr != nil {
+				for _, entry := range e.entryMgr.Entries() {
+					if entry.StandbyMode == StandbyHot && entry.PathID != e.path.ActivePathID {
+						sn.HotPathID = entry.PathID
+						break
+					}
+				}
+			}
+		}
+		e.pathMu.Unlock()
+	}
 	if e.dormant != nil {
 		sn.DormantActive = e.dormant.IsDormant()
 	}
@@ -831,6 +1276,14 @@ func (e *Engine) Snapshot() StatsSnapshot {
 			chaff += ts.ChaffBytes
 			ctrl += ts.ControlBytes
 			hdr += ts.HeaderBytes
+			sn.AlignedBlocks += ts.AlignedBlocks
+			sn.OversizePreservedBlocks += ts.OversizePreservedBlocks
+			sn.FragmentedIPPackets += ts.FragmentedIPPackets
+			sn.PaddingBytes += ts.PaddingBytes
+			sn.GapChaffBytes += ts.GapChaffBytes
+			sn.GapSuppressedCongestion += ts.GapSuppressedCongestion
+			sn.GapSuppressedLoss += ts.GapSuppressedLoss
+			sn.GapSuppressedBudget += ts.GapSuppressedBudget
 		}
 	}
 	sn.QueueSojournP95Ms = maxP95
@@ -1044,7 +1497,9 @@ func (e *Engine) handleServerConn(ctx context.Context, rawConn net.Conn) {
 				e.stats.ProbeEOF.Add(1)
 				stage = ""
 			} else {
+				_, fReason := classifyConnError(err, false)
 				e.stats.FramingErrors.Add(1)
+				e.stats.RecordFramingErrorReason(fReason)
 			}
 			_ = tConn.Close()
 			return
@@ -1055,6 +1510,7 @@ func (e *Engine) handleServerConn(ctx context.Context, rawConn net.Conn) {
 		items, _, err := reasm.UnpackBlock(firstBlk)
 		if err != nil || len(items) == 0 || items[0].SubType != SubControl {
 			e.stats.FramingErrors.Add(1)
+			e.stats.RecordFramingErrorReason(FramingErrorReasonDecode)
 			_ = tConn.Close()
 			return
 		}
@@ -1062,22 +1518,26 @@ func (e *Engine) handleServerConn(ctx context.Context, rawConn net.Conn) {
 		// the next Ping as a legacy installation.
 		if e.cfg.layout != nil && (len(items) != 1 || reasm.InProgress()) {
 			e.stats.FramingErrors.Add(1)
+			e.stats.RecordFramingErrorReason(FramingErrorReasonDecode)
 			tConn.Close()
 			return
 		}
 		initMsg, err := DecodeCtrlLaneInit(items[0].Data)
 		if err != nil {
 			e.stats.FramingErrors.Add(1)
+			e.stats.RecordFramingErrorReason(FramingErrorReasonDecode)
 			_ = tConn.Close()
 			return
 		}
 		if initMsg.PeerID != peerID {
 			e.stats.FramingErrors.Add(1)
+			e.stats.RecordFramingErrorReason(FramingErrorReasonAuth)
 			_ = tConn.Close()
 			return
 		}
 		if _, ok := VerifyLaneInitMAC(e.peerStore, initMsg); !ok {
 			e.stats.FramingErrors.Add(1)
+			e.stats.RecordFramingErrorReason(FramingErrorReasonAuth)
 			_ = tConn.Close()
 			return
 		}
@@ -1118,9 +1578,12 @@ func (e *Engine) serverReadLoop(pc *PeerContext, lc *laneConn, slot *laneSlot, r
 	for {
 		block, err := lc.conn.ReadBlock()
 		if err != nil {
+			rReason, fReason := classifyConnError(err, false)
+			lc.setCloseReason(rReason)
 			if pc.ctx.Err() == nil && !lc.draining.Load() && !pc.IsRevoked() &&
 				!errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 				e.stats.FramingErrors.Add(1)
+				e.stats.RecordFramingErrorReason(fReason)
 			}
 			return
 		}
@@ -1145,7 +1608,9 @@ func (e *Engine) serverReadLoop(pc *PeerContext, lc *laneConn, slot *laneSlot, r
 
 		items, _, err := reasm.UnpackBlock(block)
 		if err != nil {
+			lc.setCloseReason(ReconnectReasonProtocolDecode)
 			e.stats.FramingErrors.Add(1)
+			e.stats.RecordFramingErrorReason(FramingErrorReasonDecode)
 			return
 		}
 
@@ -1160,7 +1625,7 @@ func (e *Engine) serverItems(pc *PeerContext, lc *laneConn, slot *laneSlot, item
 	sawNonPongItem := false
 	for _, item := range items {
 		if item.SubType == SubControl {
-			if len(item.Data) > 0 && item.Data[0] != CtrlPong && item.Data[0] != CtrlPathState {
+			if len(item.Data) > 0 && isLivenessControlType(item.Data[0]) {
 				sawNonPongItem = true
 			}
 			e.handleServerControl(pc, lc, slot, item.Data, now)
@@ -1174,8 +1639,29 @@ func (e *Engine) serverItems(pc *PeerContext, lc *laneConn, slot *laneSlot, item
 	}
 }
 
+func isLivenessControlType(op uint8) bool {
+	switch op {
+	case CtrlPong, CtrlPathState, CtrlFeatures, CtrlPathTelemetry,
+		CtrlPathProbeReq, CtrlPathProbeData, CtrlPathProbeRes, CtrlLaneAdvisory:
+		return false
+	default:
+		return true
+	}
+}
+
 func (e *Engine) handleServerControl(pc *PeerContext, lc *laneConn, slot *laneSlot, payload []byte, now time.Time) {
 	if len(payload) == 0 {
+		return
+	}
+	switch payload[0] {
+	case CtrlFeatures:
+		e.handleServerFeatures(pc, lc, slot, payload)
+		return
+	case CtrlPathProbeReq:
+		e.handleServerProbeReq(pc, lc, slot, payload, now)
+		return
+	case CtrlPathProbeData:
+		e.handleServerProbeData(pc, lc, payload, now)
 		return
 	}
 	if payload[0] == CtrlPathState {
@@ -1346,6 +1832,10 @@ func (e *Engine) runClient(ctx context.Context) error {
 
 	wg.Add(1)
 	go func() { defer wg.Done(); e.clientHealthLoop(ctx) }()
+	if e.cfg.TCPMetrics.Enabled || e.cfg.EntryFailover.AdaptivePrimary {
+		wg.Add(1)
+		go func() { defer wg.Done(); e.clientMetricsLoop(ctx) }()
+	}
 	// Dormant evaluation loop.
 	wg.Add(1)
 	go func() {
@@ -1427,6 +1917,22 @@ func (e *Engine) clientLaneShouldBeOpen(slot *laneSlot) bool {
 	state := e.path
 	if state.CommittedGen == 0 && state.Pending != nil {
 		return false
+	}
+	if e.useLanePlan() {
+		if state.ActivePathID == 0 {
+			if spec.Role != RoleExpress {
+				return false
+			}
+			if e.entryFor(spec.PathID).StandbyMode != StandbyCold {
+				return true
+			}
+			return e.warm.requested[spec.PathID] && (!e.stats.CommonFailure.Load() || e.sendPath.Load() == 0)
+		}
+		plan := e.currentLanePlanLocked()
+		if e.waking {
+			return spec.PathID == state.ActivePathID && plan.IsSteadyDesired(slot.id)
+		}
+		return plan.ShouldBeOpen(slot.id)
 	}
 	if spec.PathID == state.ActivePathID {
 		return true
@@ -1513,11 +2019,23 @@ func (e *Engine) clientLaneMaintainLoop(ctx context.Context, slot *laneSlot, ini
 					backoffIdx = 0
 					continue
 				}
+				var hotChanged bool
 				e.pathMu.Lock()
-				if entry.StandbyMode == StandbyCold && !slot.isBulk && !errors.Is(err, errValidation) {
-					e.warm.failed[entry.PathID] = true
-					if e.warm.requested[entry.PathID] || e.sendPath.Load() == 0 {
-						e.requestColdLocked(e.sendPath.Load() == 0)
+				if !slot.isBulk && !errors.Is(err, errValidation) {
+					if e.useLanePlan() && entry.PathID != e.path.ActivePathID {
+						prevHot := e.warm.hotPathID
+						e.warm.failed[entry.PathID] = true
+						e.warm.requested[entry.PathID] = false
+						e.recomputeLanePlanLocked()
+						hotChanged = e.warm.hotPathID != prevHot && e.warm.hotPathID != 0
+						if e.sendPath.Load() == 0 {
+							e.requestColdLocked(true)
+						}
+					} else if entry.StandbyMode == StandbyCold {
+						e.warm.failed[entry.PathID] = true
+						if e.warm.requested[entry.PathID] || e.sendPath.Load() == 0 {
+							e.requestColdLocked(e.sendPath.Load() == 0)
+						}
 					}
 				}
 				if e.waking && entry.PathID == e.path.ActivePathID {
@@ -1525,6 +2043,9 @@ func (e *Engine) clientLaneMaintainLoop(ctx context.Context, slot *laneSlot, ini
 					e.broadcastWake()
 				}
 				e.pathMu.Unlock()
+				if hotChanged {
+					e.broadcastWake()
+				}
 				if errors.Is(err, ErrTopologyMismatch) {
 					log.Printf("%v on %s", err, entry.Name)
 				}
@@ -1586,6 +2107,7 @@ func (e *Engine) installClientLaneConn(ctx context.Context, slot *laneSlot, lc *
 	slot.mu.Lock()
 	lc.onWriteError = func() { e.detachClientConnOnError(ctx, slot, lc) }
 	old := slot.installLocked(lc, e.dormant.IsDormant())
+	e.syncSlotBlockBudget(slot, lc.pathID)
 	slot.mu.Unlock()
 	e.startClientReader(ctx, slot, lc, old, planned, nil)
 }
@@ -1598,6 +2120,12 @@ func (e *Engine) startClientReader(ctx context.Context, slot *laneSlot, lc, old 
 		e.detachClientConnOnError(ctx, slot, lc)
 		e.untrackConn(lc)
 	}()
+	// Post-publish v1.3 CtrlFeatures (0x08) negotiation: strictly AFTER path
+	// verification and reader startup, never during candidate handshake, and
+	// never on connect-ip or legacy peers.
+	if !lc.connectIPMode && !e.legacy.Load() {
+		go e.sendFeaturesOffer(ctx, lc)
+	}
 	if e.dormant.IsDormant() && lc.canSend() {
 		e.syncDormant(time.Now())
 	}
@@ -1620,7 +2148,8 @@ func (e *Engine) dialClientLane(ctx context.Context, slot *laneSlot, entry Entry
 		return nil, err
 	}
 
-	TuneTCPConn(tConn.RawConn(), e.cfg.tuneFor(slot.id, e.layered(), false))
+	tune := e.cfg.tuneFor(slot.id, e.layered(), false)
+	TuneTCPConn(tConn.RawConn(), tune)
 
 	isConnectIP := tConn.TransportName() == TransportConnectIP || e.isConnectIP()
 	rollTarget := e.lifecycle.NewRollTarget()
@@ -1630,6 +2159,7 @@ func (e *Engine) dialClientLane(ctx context.Context, slot *laneSlot, entry Entry
 		total = 1
 	}
 	lc := newLaneConn(slot, e.cfg.PeerID, session, entry.Name, tConn, isConnectIP, rollTarget)
+	lc.syncSocketTelemetry(tune)
 
 	// Send authenticated CtrlLaneInit carrying peerID + HMAC + laneID + totalLanes + sessionID
 	// (strictly skipped in pure RFC 9484 connect-ip mode!).
@@ -1659,7 +2189,62 @@ func (e *Engine) dialClientLane(ctx context.Context, slot *laneSlot, entry Entry
 	return lc, nil
 }
 
+const maxShaperBulkDepth = 4
+
+func (s *laneSlot) shaperBulkSaturated() bool {
+	if s.shaper == nil {
+		return false
+	}
+	limit := min(cap(s.shaper.inCh), maxShaperBulkDepth)
+	if limit <= 0 {
+		limit = 1
+	}
+	return len(s.shaper.inCh) >= limit
+}
+
+// enqueueBulkWithACKPreemption forwards bulkItem to slot.shaper.inCh without
+// head-of-line blocking slot.ackCh: any arriving priority ACK immediately
+// preempts and forwards to slot.shaper.ackInCh.
+func (s *laneSlot) enqueueBulkWithACKPreemption(
+	ctx context.Context,
+	bulkItem queuedItem,
+	dispatchACK func(outboundPacket) bool,
+) error {
+	select {
+	case s.shaper.inCh <- bulkItem:
+		s.shaper.enqueuedDemandBytes.Add(uint64(itemWireApprox(bulkItem.TFCItem)))
+		return nil
+	default:
+	}
+	for {
+		if s.ackCh != nil {
+			select {
+			case ackPkt := <-s.ackCh:
+				if !dispatchACK(ackPkt) {
+					return ctx.Err()
+				}
+				continue
+			default:
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case ackPkt := <-s.ackCh:
+			if !dispatchACK(ackPkt) {
+				return ctx.Err()
+			}
+		case s.shaper.inCh <- bulkItem:
+			s.shaper.enqueuedDemandBytes.Add(uint64(itemWireApprox(bulkItem.TFCItem)))
+			return nil
+		}
+	}
+}
+
 func (e *Engine) clientLaneWriteLoop(ctx context.Context, slot *laneSlot) {
+	slot.writeLoopRunning.Store(true)
+	defer slot.writeLoopRunning.Store(false)
+
 	rollCheckPeriod := 2 * time.Second
 	if minAge := e.cfg.Lifecycle.RollAgeMin; minAge > 0 && minAge/4 < rollCheckPeriod {
 		rollCheckPeriod = minAge / 4
@@ -1670,54 +2255,145 @@ func (e *Engine) clientLaneWriteLoop(ctx context.Context, slot *laneSlot) {
 	rollTicker := time.NewTicker(rollCheckPeriod)
 	defer rollTicker.Stop()
 
-	for {
-		select {
-		case <-ctx.Done():
-			return
-
-		case pkt := <-slot.sendCh:
-
-			lc := slot.active.Load()
-			if lc == nil || !slot.isHealthyForSend() {
-				// If waking from close_all dormancy on Lane 0, briefly wait for cold dial.
-				if !slot.isBulk && e.dormant.Mode() == DormantModeCloseAll && e.dormant.Lane0Active() {
-					lc = e.waitForColdWakeLane0(ctx, slot)
-				}
+	dispatchClientPkt := func(pkt outboundPacket) bool {
+		lc := slot.active.Load()
+		if lc == nil || !slot.isHealthyForSend() {
+			// If waking from close_all dormancy on Lane 0, briefly wait for cold dial.
+			if !slot.isBulk && e.dormant.Mode() == DormantModeCloseAll && e.dormant.Lane0Active() {
+				lc = e.waitForColdWakeLane0(ctx, slot)
 			}
-			if lc == nil || !slot.accepts(pkt) {
-				if !failoverPacketAcrossLanes(e.lanes, slot, pkt, e.enqueueClientOnSlot) {
-					e.stats.NoHealthyConnDrops.Add(1)
-				}
-				continue
+		}
+		if lc == nil || !slot.accepts(pkt) {
+			if !failoverPacketAcrossLanes(e.lanes, slot, pkt, e.enqueueClientOnSlot) {
+				e.stats.NoHealthyConnDrops.Add(1)
+				recordPacketDrop(e.stats, nil, pkt)
 			}
+			return true
+		}
 
-			if e.isConnectIP() {
-				lc, n, err := lc.writeOnSlot(shapedBlock{data: pkt.data, owner: pkt.owner, epoch: pkt.epoch, items: []queuedItem{pkt.queued()}, starts: []time.Time{pkt.enqueuedAt}})
+		if e.isConnectIP() {
+			lc, n, err := lc.writeOnSlot(shapedBlock{data: pkt.data, owner: pkt.owner, epoch: pkt.epoch, items: []queuedItem{pkt.queued()}, starts: []time.Time{pkt.enqueuedAt}})
+			pkt.release()
+			if err != nil {
+				_, fReason := classifyConnError(err, true)
+				e.stats.FramingErrors.Add(1)
+				e.stats.RecordFramingErrorReason(fReason)
+				return true
+			}
+			slot.txBytes.Add(int64(n))
+			if shouldRoll, _ := e.lifecycle.ShouldRoll(lc.rollTarget, lc.createdAt, time.Now(), lc.txBytes.Load(), lc.rxBytes.Load()); shouldRoll {
+				e.triggerMakeBeforeBreakRoll(ctx, slot, lc)
+			}
+			return true
+		}
+
+		item := pkt.queued()
+		if pkt.isACK {
+			if err := slot.shaper.enqueueACK(ctx, item); err != nil {
 				pkt.release()
-				if err != nil {
-					e.stats.FramingErrors.Add(1)
+				return false
+			}
+			return true
+		}
+		return true
+	}
+
+	dispatchACKOnly := func(ackPkt outboundPacket) bool {
+		ackPkt.isACK = true
+		return dispatchClientPkt(ackPkt)
+	}
+
+	ackBurst := 0
+	for {
+		// Keep TFCShaper's bulk FIFO shallow (<= maxShaperBulkDepth) so live
+		// Bulk backlog stays in slot.fairQ under ComputeQueueBudgets + DRR, and
+		// never block slot.ackCh while waiting for shaper bulk capacity.
+		if !e.isConnectIP() && slot.shaperBulkSaturated() {
+			if slot.ackCh != nil {
+				select {
+				case ackPkt := <-slot.ackCh:
+					ackBurst++
+					if !dispatchACKOnly(ackPkt) {
+						return
+					}
+					continue
+				default:
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case ackPkt := <-slot.ackCh:
+				ackBurst++
+				if !dispatchACKOnly(ackPkt) {
+					return
+				}
+			case <-slot.shaper.bulkDrainCh:
+			case now := <-rollTicker.C:
+				lc := slot.active.Load()
+				if lc != nil && !e.dormant.IsDormant() {
+					if shouldRoll, _ := e.lifecycle.ShouldRoll(lc.rollTarget, lc.createdAt, now, lc.txBytes.Load(), lc.rxBytes.Load()); shouldRoll {
+						e.triggerMakeBeforeBreakRoll(ctx, slot, lc)
+					}
+				}
+			}
+			continue
+		}
+
+		var pkt outboundPacket
+		var ok bool
+		pkt, ok = slot.popNextOutboundNonBlocking(&ackBurst)
+		if !ok {
+			select {
+			case <-ctx.Done():
+				return
+			case pkt = <-slot.ackCh:
+				ackBurst++
+			case pkt = <-slot.sendCh:
+				ackBurst = 0
+			case <-slot.fairNotifyCh:
+				pkt, ok = slot.popFair()
+				if !ok {
 					continue
 				}
-				slot.txBytes.Add(int64(n))
-				if shouldRoll, _ := e.lifecycle.ShouldRoll(lc.rollTarget, lc.createdAt, time.Now(), lc.txBytes.Load(), lc.rxBytes.Load()); shouldRoll {
+				ackBurst = 0
+			case now := <-rollTicker.C:
+				lc := slot.active.Load()
+				if lc == nil || e.dormant.IsDormant() {
+					continue
+				}
+				if shouldRoll, _ := e.lifecycle.ShouldRoll(lc.rollTarget, lc.createdAt, now, lc.txBytes.Load(), lc.rxBytes.Load()); shouldRoll {
 					e.triggerMakeBeforeBreakRoll(ctx, slot, lc)
 				}
 				continue
 			}
+		}
 
-			item := pkt.queued()
-			if err := slot.shaper.enqueue(ctx, item); err != nil {
-				pkt.release()
+		if e.isConnectIP() || pkt.isACK {
+			if !dispatchClientPkt(pkt) {
 				return
 			}
-		case now := <-rollTicker.C:
-			lc := slot.active.Load()
-			if lc == nil || e.dormant.IsDormant() {
-				continue
+			continue
+		}
+
+		lc := slot.active.Load()
+		if lc == nil || !slot.isHealthyForSend() {
+			if !slot.isBulk && e.dormant.Mode() == DormantModeCloseAll && e.dormant.Lane0Active() {
+				lc = e.waitForColdWakeLane0(ctx, slot)
 			}
-			if shouldRoll, _ := e.lifecycle.ShouldRoll(lc.rollTarget, lc.createdAt, now, lc.txBytes.Load(), lc.rxBytes.Load()); shouldRoll {
-				e.triggerMakeBeforeBreakRoll(ctx, slot, lc)
+		}
+		if lc == nil || !slot.accepts(pkt) {
+			if !failoverPacketAcrossLanes(e.lanes, slot, pkt, e.enqueueClientOnSlot) {
+				e.stats.NoHealthyConnDrops.Add(1)
+				recordPacketDrop(e.stats, nil, pkt)
 			}
+			continue
+		}
+
+		item := pkt.queued()
+		if err := slot.enqueueBulkWithACKPreemption(ctx, item, dispatchACKOnly); err != nil {
+			pkt.release()
+			return
 		}
 	}
 }
@@ -1754,7 +2430,9 @@ func (e *Engine) emitClientShapedBlock(slot *laneSlot, b shapedBlock) error {
 		ctx := e.runCtx
 		e.runCtxMu.RUnlock()
 		if ctx != nil && ctx.Err() == nil && !lc.draining.Load() {
+			_, fReason := classifyConnError(err, true)
 			e.stats.FramingErrors.Add(1)
+			e.stats.RecordFramingErrorReason(fReason)
 		}
 		return nil
 	}
@@ -1781,6 +2459,10 @@ func (e *Engine) detachClientConnOnError(ctx context.Context, slot *laneSlot, lc
 		e.refreshClientActiveLaneCount()
 		if ctx.Err() == nil && !lc.draining.Load() && e.clientLaneShouldBeOpen(slot) {
 			e.stats.LaneReconnects.Add(1)
+			e.stats.RecordReconnectReason(lc.takeCloseReason(ReconnectReasonOther))
+			if e.pathQuality != nil && lc.pathID != 0 {
+				e.pathQuality.RecordReconnect(lc.pathID, time.Now())
+			}
 			e.evaluateClientEntryFailover(ctx, lc.entryName, !slot.isBulk)
 			select {
 			case slot.reconnectCh <- struct{}{}:
@@ -1809,8 +2491,11 @@ func (e *Engine) clientHealthLoop(ctx context.Context) {
 			var blackholedEntry string
 			for _, slot := range e.lanes {
 				lc, act := slot.evaluate(now)
-				if lc != nil && (act.Reason == "pong_timeout_retry" || act.Reason == "pong_timeout_blackholed") && uint32(lc.pathID) == e.sendPath.Load() {
+				if lc != nil && (act.Reason == "pong_timeout_retry" || act.Reason == "pong_timeout_blackholed" || act.Reason == "pong_timeout_tcp_progress_soft_replace") && uint32(lc.pathID) == e.sendPath.Load() {
 					missedPath = lc.pathID
+				}
+				if lc != nil && act.SoftReplace {
+					e.triggerLaneReplacement(ctx, slot, lc, ReplaceLatePong)
 				}
 				if act.State == LaneBlackholed && act.StateChanged && slot.disconnect(lc) {
 					anyBlackholed = true
@@ -1818,13 +2503,19 @@ func (e *Engine) clientHealthLoop(ctx context.Context) {
 					if !slot.isBulk {
 						lane0Blackholed = true
 					}
+					lc.setCloseReason(ReconnectReasonBlackhole)
 					e.stats.BlackholeDetections.Add(1)
+					if e.pathQuality != nil && lc.pathID != 0 {
+						e.pathQuality.RecordBlackhole(lc.pathID, now)
+					}
 					lc.draining.Store(true)
 					e.refreshClientActiveLaneCount()
 					go lc.Close()
 					blackholedSlots = append(blackholedSlots, slot)
 				}
 			}
+
+			e.evaluateClientSoftReplace(ctx, now)
 
 			if e.layered() {
 				e.warmupTick(now, missedPath)
@@ -1835,6 +2526,7 @@ func (e *Engine) clientHealthLoop(ctx context.Context) {
 				for _, slot := range blackholedSlots {
 					if e.clientLaneShouldBeOpen(slot) {
 						e.stats.LaneReconnects.Add(1)
+						e.stats.RecordReconnectReason(ReconnectReasonBlackhole)
 						select {
 						case slot.reconnectCh <- struct{}{}:
 						default:
@@ -1975,6 +2667,15 @@ func (e *Engine) clientDormantLoop(ctx context.Context) {
 // On wake the active path gets the first dial attempts. A failed
 // attempt also releases standby maintenance so recovery cannot stall.
 func (e *Engine) activeRestoredLocked() bool {
+	if e.useLanePlan() {
+		plan := e.currentLanePlanLocked()
+		for _, id := range e.cfg.layout.ByPath[e.path.ActivePathID] {
+			if plan.IsSteadyDesired(int(id)) && e.lanes[id].usable() == nil {
+				return false
+			}
+		}
+		return true
+	}
 	for _, id := range e.cfg.layout.ByPath[e.path.ActivePathID] {
 		if e.lanes[id].usable() == nil {
 			return false
@@ -2045,18 +2746,56 @@ func (e *Engine) syncDormant(now time.Time) {
 }
 
 func (e *Engine) triggerMakeBeforeBreakRoll(ctx context.Context, slot *laneSlot, target *laneConn) bool {
-	if ctx.Err() != nil || slot.active.Load() != target || !e.clientLaneShouldBeOpen(slot) {
+	return e.triggerLaneReplacement(ctx, slot, target, ReplaceLifecycle)
+}
+
+func (e *Engine) softReplaceCooldown() time.Duration {
+	cd := 5 * e.cfg.Health.EffectiveSoftReplaceAfter()
+	if cd < 2*time.Second {
+		cd = 2 * time.Second
+	}
+	if cd > 10*time.Second {
+		cd = 10 * time.Second
+	}
+	return cd
+}
+
+func (e *Engine) triggerLaneReplacement(ctx context.Context, slot *laneSlot, target *laneConn, reason ReplaceReason) bool {
+	if target == nil || ctx == nil || ctx.Err() != nil || slot.active.Load() != target || !e.clientLaneShouldBeOpen(slot) {
 		return false
 	}
 	if e.layered() && (e.stats.CommonFailure.Load() || time.Since(time.Unix(0, e.lastHandshake.Load())) < e.cfg.EntryFailover.HandshakeQuietWindow.Duration()) {
 		return false
 	}
+	pathIdx := target.pathID
+	if int(pathIdx) >= len(e.softReplacing) {
+		pathIdx = 0
+	}
+	var prevSoftLast int64
+	if reason.isSoft() {
+		nowNs := time.Now().UnixNano()
+		prevSoftLast = e.softReplaceLast[pathIdx].Load()
+		if prevSoftLast != 0 && time.Duration(nowNs-prevSoftLast) < e.softReplaceCooldown() {
+			return false
+		}
+		if !e.softReplacing[pathIdx].CompareAndSwap(false, true) {
+			return false
+		}
+		e.softReplaceLast[pathIdx].Store(nowNs)
+	}
 	if !slot.rolling.CompareAndSwap(false, true) {
+		if reason.isSoft() {
+			e.softReplaceLast[pathIdx].Store(prevSoftLast)
+			e.softReplacing[pathIdx].Store(false)
+		}
 		return false
 	}
 	go func() {
 		defer func() {
 			slot.rolling.Store(false)
+			if reason.isSoft() {
+				e.softReplacing[pathIdx].Store(false)
+			}
 			// A failure during MBB may already have consumed the reconnect
 			// signal while this goroutine still owned the slot.
 			if e.layered() && slot.active.Load() == nil {
@@ -2069,6 +2808,12 @@ func (e *Engine) triggerMakeBeforeBreakRoll(ctx context.Context, slot *laneSlot,
 		if e.layered() {
 			if err := e.negotiateOwned(ctx, slot, e.entryFor(target.pathID), target, false); err == nil {
 				e.stats.LaneRolls.Add(1)
+				if reason.isSoft() {
+					e.stats.SoftReplacements.Add(1)
+					e.stats.RecordReconnectReason(ReconnectReasonSoftReplace)
+				} else {
+					e.stats.RecordReconnectReason(ReconnectReasonLifecycleRoll)
+				}
 			} else if errors.Is(err, ErrTopologyMismatch) {
 				log.Printf("%v on lane %d", err, slot.id)
 			}
@@ -2076,18 +2821,37 @@ func (e *Engine) triggerMakeBeforeBreakRoll(ctx context.Context, slot *laneSlot,
 		}
 		replacement, err := e.dialClientLane(ctx, slot, e.entryMgr.ActiveEntry())
 		if err != nil {
+			if reason.isSoft() {
+				e.stats.RecordReconnectReason(ReconnectReasonMBBFailure)
+			}
 			return
 		}
 		e.stats.LaneRolls.Add(1)
+		if reason.isSoft() {
+			e.stats.SoftReplacements.Add(1)
+			e.stats.RecordReconnectReason(ReconnectReasonSoftReplace)
+		} else {
+			e.stats.RecordReconnectReason(ReconnectReasonLifecycleRoll)
+		}
 		e.installClientLaneConn(ctx, slot, replacement, true)
 	}()
 	return true
 }
 
 func (e *Engine) drainAndClose(ctx context.Context, old *laneConn) {
+	e.drainAndCloseWithFloor(ctx, old, 0)
+}
+
+func (e *Engine) drainAndCloseWithFloor(ctx context.Context, old *laneConn, minIdleFloor time.Duration) {
 	drainStart := time.Now()
 	idleLimit := e.cfg.DrainIdle.Duration()
+	if minIdleFloor > idleLimit {
+		idleLimit = minIdleFloor
+	}
 	maxLimit := e.cfg.DrainMax.Duration()
+	if maxLimit > 0 && idleLimit > maxLimit {
+		idleLimit = maxLimit
+	}
 	poll := 200 * time.Millisecond
 	if idleLimit > 0 && idleLimit/4 < poll {
 		poll = idleLimit / 4
@@ -2121,9 +2885,12 @@ func (e *Engine) clientReadLoop(ctx context.Context, lc *laneConn, slot *laneSlo
 	for {
 		block, err := lc.conn.ReadBlock()
 		if err != nil {
+			rReason, fReason := classifyConnError(err, false)
+			lc.setCloseReason(rReason)
 			if ctx.Err() == nil && !lc.draining.Load() &&
 				!errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 				e.stats.FramingErrors.Add(1)
+				e.stats.RecordFramingErrorReason(fReason)
 			}
 			return
 		}
@@ -2141,7 +2908,9 @@ func (e *Engine) clientReadLoop(ctx context.Context, lc *laneConn, slot *laneSlo
 
 		items, _, err := reasm.UnpackBlock(block)
 		if err != nil {
+			lc.setCloseReason(ReconnectReasonProtocolDecode)
 			e.stats.FramingErrors.Add(1)
+			e.stats.RecordFramingErrorReason(FramingErrorReasonDecode)
 			return
 		}
 
@@ -2151,7 +2920,7 @@ func (e *Engine) clientReadLoop(ctx context.Context, lc *laneConn, slot *laneSlo
 		for _, item := range items {
 			switch item.SubType {
 			case SubControl:
-				if len(item.Data) > 0 && item.Data[0] != CtrlPong && item.Data[0] != CtrlPathState {
+				if len(item.Data) > 0 && isLivenessControlType(item.Data[0]) {
 					sawNonPongItem = true
 				}
 				e.handleClientControl(lc, slot, item.Data, now)
@@ -2233,7 +3002,11 @@ func (e *Engine) handleClientControl(lc *laneConn, slot *laneSlot, payload []byt
 		slot.mu.Lock()
 		defer slot.mu.Unlock()
 		if err == nil && slot.current(lc) && lc.sessionID == e.SessionID() {
+			beforeLate := slot.health.Snapshot().LatePongs
 			if _, ok := slot.health.OnPong(seq, echoMonoNs, now); ok {
+				if e.pathQuality != nil && lc.pathID != 0 {
+					e.pathQuality.RecordProbeSuccess(lc.pathID, now)
+				}
 				if !lc.Verified() {
 					lc.ready.Store(uint32(Verified))
 					slot.refreshLocked(now)
@@ -2247,10 +3020,22 @@ func (e *Engine) handleClientControl(lc *laneConn, slot *laneSlot, payload []byt
 					}
 					e.notifyPath()
 				}
+			} else if slot.health.Snapshot().LatePongs > beforeLate && e.pathQuality != nil && lc.pathID != 0 {
+				e.pathQuality.RecordLatePong(lc.pathID, now)
 			}
 		}
 	case CtrlKeepalive:
 		// Already refreshed via OnRxValid.
+	case CtrlFeatures:
+		e.handleClientFeatures(lc, slot, payload)
+	case CtrlPathTelemetry:
+		e.handleClientPathTelemetry(lc, payload, now)
+	case CtrlPathProbeData:
+		e.handleClientProbeData(lc, payload, now)
+	case CtrlPathProbeRes:
+		e.handleClientProbeRes(lc, payload)
+	case CtrlLaneAdvisory:
+		e.handleClientLaneAdvisory(lc, payload)
 	case CtrlDrain:
 		if id, err := DecodeCtrlDrain(payload); err == nil && int(id) == slot.id {
 			slot.mu.Lock()
@@ -2332,7 +3117,17 @@ func (e *Engine) RouteOutboundPacket(pkt []byte) {
 	e.stats.TxPackets.Add(1)
 	e.stats.TxBytes.Add(uint64(len(pkt)))
 
+	var dupRes DupACKResult
+	if e.dupTracker != nil {
+		dupRes = e.dupTracker.Observe(meta)
+	}
+	isPriorityACK := meta.IsPureACK || (meta.ValidTCPHeader && meta.HasSACK && meta.PayloadLen == 0) || dupRes.IsDupACK || dupRes.WindowReopen
+	flowKey, _ := FlowKeyFromMeta(meta)
+
 	v := e.viewLocked()
+	if e.cfg.FlowSchedule.Migration && e.cfg.FlowSchedule.Mode != "static" && e.flowSched != nil && e.flowPin != nil {
+		maybeMigrateGraduatedFlow(v, e.lanes, e.flowPin, e.flowSched, meta, flowKey, len(pkt), now, e.stats, nil)
+	}
 	slot, immediate := v.choose(e.lanes, e.flowPin, &e.datagramRoutes, meta, len(pkt), now)
 	if slot == nil && !e.layered() && e.dormant != nil && e.dormant.Mode() == DormantModeCloseAll && e.dormant.Lane0Active() {
 		for _, s := range e.lanes {
@@ -2342,11 +3137,21 @@ func (e *Engine) RouteOutboundPacket(pkt []byte) {
 			}
 		}
 	}
-	item := outboundPacket{epoch: v.epoch(), subType: SubIPComplete, data: pkt, enqueuedAt: now, immediate: immediate}
-	if slot != nil && meta.IsDual && !e.isConnectIP() && canDualSend(e.cfg.TFC.Profile, e.cfg.TFC.packCap(), len(pkt)) {
+	item := outboundPacket{
+		epoch:      v.epoch(),
+		subType:    SubIPComplete,
+		data:       pkt,
+		enqueuedAt: now,
+		immediate:  immediate || isPriorityACK,
+		isACK:      isPriorityACK,
+		isControl:  meta.IsControl,
+		flowKey:    flowKey,
+		flowHash:   meta.FlowHash,
+	}
+	if slot != nil && meta.IsDual && !e.isConnectIP() && slotCanDualSend(slot, e.cfg, len(pkt)) {
 		item.subType = SubDualIP
 		item.dedupID = uint16(e.dedupSeq.Add(1))
-		sent := enqueueDual(v, slot, meta.SymFlowHash, item, e.enqueueClientOnSlot)
+		sent := enqueueDual(v, slot, meta.SymFlowHash, item, e.enqueueClientOnSlot, e.stats, nil)
 		e.stats.DualCandidates.Add(1)
 		e.stats.DualCopiesSent.Add(sent)
 		return
@@ -2354,8 +3159,12 @@ func (e *Engine) RouteOutboundPacket(pkt []byte) {
 	e.enqueueClientOnSlot(slot, item)
 }
 
-func enqueueDual(v RouteView, first *laneSlot, hash uint32, p outboundPacket, enqueue func(*laneSlot, outboundPacket) bool) uint64 {
+func enqueueDual(v RouteView, first *laneSlot, hash uint32, p outboundPacket, enqueue func(*laneSlot, outboundPacket) bool, stats *Stats, peerStats *PeerStats) uint64 {
 	alt := scoredChoice(v.Eligible, first, hash^0x9e3779b9)
+	if alt != nil && alt.shaper != nil && !alt.shaper.CanDualSend(len(p.data)) {
+		alt = nil
+	}
+	p.suppressUniqueDrop = true
 	var other outboundPacket
 	if alt != nil {
 		// Each bulk lane may independently mark ECN before enqueue.
@@ -2375,21 +3184,35 @@ func enqueueDual(v RouteView, first *laneSlot, hash uint32, p outboundPacket, en
 		p.dual.lanes[1] = alt
 		sent++
 	}
+	if sent == 0 {
+		addUniqueDrop(stats, peerStats)
+		if alt != nil {
+			addDupCopyDrop(stats, peerStats)
+		}
+	} else if alt != nil && sent == 1 {
+		addDupCopyDrop(stats, peerStats)
+	}
 	return sent
 }
 
 func (e *Engine) enqueueClientOnSlot(slot *laneSlot, item outboundPacket) bool {
 	if slot == nil {
 		e.stats.NoHealthyConnDrops.Add(1)
+		if !item.suppressUniqueDrop {
+			recordPacketDrop(e.stats, nil, item)
+		}
 		return false
 	}
 	marked := false
 	if slot.bulkRole(item.epoch.PathID) && slot.congested(e.cfg) {
 		marked = MarkECNCE(item.data)
 	}
-	if slot.enqueue(item) {
+	if ok, usedACK := slot.enqueueWithBackpressure(item, e.cfg, e.stats, nil); ok {
 		if marked {
 			e.stats.ECNMarked.Add(1)
+		}
+		if usedACK {
+			e.stats.ACKPriorityPackets.Add(1)
 		}
 		if slot.bulkRole(item.epoch.PathID) {
 			e.stats.BulkTxPackets.Add(1)
@@ -2403,26 +3226,66 @@ func (e *Engine) enqueueClientOnSlot(slot *laneSlot, item outboundPacket) bool {
 	} else {
 		e.stats.Lane0Drops.Add(1)
 	}
+	if !item.suppressUniqueDrop {
+		recordPacketDrop(e.stats, nil, item)
+	}
 	return false
 }
 
 func (s *laneSlot) congested(cfg Config) bool {
-	count := len(s.sendCh)
+	count := len(s.sendCh) + len(s.ackCh) + s.fairQLen()
 	if s.shaper != nil {
-		count += len(s.shaper.inCh)
+		count += len(s.shaper.inCh) + len(s.shaper.ackInCh)
 	}
-	return count >= cfg.BulkECNThreshold || s.queue.Load().pending.Load() >= int64(cfg.BulkECNThreshold*cfg.TunMTU)
+	pending := s.queue.Load().pending.Load()
+	if count >= cfg.BulkECNThreshold || pending >= int64(cfg.BulkECNThreshold*cfg.TunMTU) {
+		return true
+	}
+	if lc := s.active.Load(); lc != nil {
+		if m := lc.latestMetrics(); m != nil && m.Sample.Valid && m.EffectiveRateBps > 0 {
+			targetBytes, _ := ComputeQueueBudgets(m.EffectiveRateBps)
+			if pending >= int64(targetBytes) {
+				return true
+			}
+			if s.queue.Load().oldestWaitMs(time.Now()) >= 25.0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
-func (p outboundPacket) release() { p.owner.finish(p.ticket, len(p.data)) }
+func (p outboundPacket) release() {
+	if p.owner != nil {
+		p.owner.finish(p.ticket, len(p.data))
+	}
+}
 
 // Called after producers stop, or under the server session lock before publishing a new owner.
 func (s *laneSlot) discardQueued() {
+	if s.ackCh != nil {
+		for {
+			select {
+			case pkt := <-s.ackCh:
+				pkt.release()
+			default:
+				goto drainSend
+			}
+		}
+	}
+drainSend:
 	for {
 		select {
 		case pkt := <-s.sendCh:
 			pkt.release()
 		default:
+			if s.fairQ != nil {
+				for _, item := range s.fairQ.Drain() {
+					if pkt, ok := item.Meta.(outboundPacket); ok {
+						pkt.release()
+					}
+				}
+			}
 			if s.shaper != nil {
 				s.shaper.discardQueued()
 			}
@@ -2432,26 +3295,127 @@ func (s *laneSlot) discardQueued() {
 }
 
 func (s *laneSlot) enqueue(p outboundPacket) bool {
+	ok, _ := s.enqueueWithBackpressure(p, Config{}, nil, nil)
+	return ok
+}
+
+func (s *laneSlot) enqueueWithBackpressure(p outboundPacket, cfg Config, stats *Stats, peerStats *PeerStats) (accepted bool, usedACK bool) {
 	// Controls bypass the payload queues. Invalid input must not stop the lane's shaper.
 	if (p.subType != SubIPComplete && p.subType != SubDualIP) || len(p.data) == 0 || len(p.data) > MaxPayloadSize {
-		return false
+		return false, false
 	}
 	owner := s.queue.Load()
 	if p.owner != nil && p.owner.sessionID != owner.sessionID {
-		return false
+		return false, false
 	}
 	p.owner = owner
 	if p.enqueuedAt.IsZero() {
 		p.enqueuedAt = time.Now()
 	}
 	p.ticket = owner.add(p.enqueuedAt, len(p.data))
+
+	// Priority ACK/SACK/DupACK path: dedicated ackCh (cap 32) bypassing bulk backlog.
+	if p.isACK && s.ackCh != nil {
+		select {
+		case s.ackCh <- p:
+			return true, true
+		default:
+		}
+	}
+
+	// Non-blocking 64-bucket DRR fairness queue for live Bulk data lanes.
+	if s.writeLoopRunning.Load() && s.bulkRole(p.epoch.PathID) && s.fairQ != nil && !p.isControl && !p.isACK {
+		if lc := s.active.Load(); lc != nil {
+			if m := lc.latestMetrics(); m != nil && m.Sample.Valid && m.EffectiveRateBps > 0 {
+				_, hardBytes := ComputeQueueBudgets(m.EffectiveRateBps)
+				hardPkts := cfg.BulkQueueCap
+				if hardPkts <= 0 {
+					hardPkts = DefaultBulkQueueCap
+				}
+				s.fairQ.UpdateCaps(hardBytes, hardPkts)
+			}
+		}
+		ok, evicted := s.fairQ.Enqueue(FairQueueItem{
+			Key:        p.flowKey,
+			FlowHash:   p.flowHash,
+			Data:       p.data,
+			Size:       len(p.data),
+			EnqueuedAt: p.enqueuedAt,
+			Meta:       p,
+		})
+		for _, ev := range evicted {
+			if evPkt, isPkt := ev.Meta.(outboundPacket); isPkt {
+				evPkt.release()
+				if stats != nil {
+					stats.BulkDrops.Add(1)
+				}
+				if peerStats != nil {
+					peerStats.BulkDrops.Add(1)
+				}
+				recordPacketDrop(stats, peerStats, evPkt)
+			}
+		}
+		if !ok {
+			p.release()
+			return false, false
+		}
+		select {
+		case s.fairNotifyCh <- struct{}{}:
+		default:
+		}
+		return true, false
+	}
+
 	select {
 	case s.sendCh <- p:
-		return true
+		return true, false
 	default:
 		p.release()
-		return false
+		return false, false
 	}
+}
+
+func (s *laneSlot) popNextOutboundNonBlocking(ackBurst *int) (outboundPacket, bool) {
+	if *ackBurst >= DefaultTFCMaxACKBurst {
+		select {
+		case pkt := <-s.sendCh:
+			*ackBurst = 0
+			return pkt, true
+		default:
+		}
+		if pkt, ok := s.popFair(); ok {
+			*ackBurst = 0
+			return pkt, true
+		}
+		if s.ackCh != nil {
+			select {
+			case pkt := <-s.ackCh:
+				*ackBurst = 1
+				return pkt, true
+			default:
+			}
+		}
+		return outboundPacket{}, false
+	}
+	if s.ackCh != nil {
+		select {
+		case pkt := <-s.ackCh:
+			*ackBurst++
+			return pkt, true
+		default:
+		}
+	}
+	select {
+	case pkt := <-s.sendCh:
+		*ackBurst = 0
+		return pkt, true
+	default:
+	}
+	if pkt, ok := s.popFair(); ok {
+		*ackBurst = 0
+		return pkt, true
+	}
+	return outboundPacket{}, false
 }
 
 func healthEvalInterval(cfg HealthConfig) time.Duration {
@@ -2594,7 +3558,731 @@ func (s *laneSlot) emitBlock(b shapedBlock, lanes []*laneSlot, enqueue func(*lan
 			item.release()
 		} else if !failoverPacketAcrossLanes(lanes, s, item.original, enqueue) {
 			stats.NoHealthyConnDrops.Add(1)
+			recordPacketDrop(stats, nil, item.original)
 		}
 	}
 	return lc, 0, err
+}
+
+// --- DirectL3 v1.3 Phase 1 Engine Integration Helpers ---
+
+func addUniqueDrop(stats *Stats, peerStats *PeerStats) {
+	if stats != nil {
+		stats.UniqueIPDrops.Add(1)
+	}
+	if peerStats != nil {
+		peerStats.UniqueIPDrops.Add(1)
+	}
+}
+
+func addDupCopyDrop(stats *Stats, peerStats *PeerStats) {
+	if stats != nil {
+		stats.DupCopyDrops.Add(1)
+	}
+	if peerStats != nil {
+		peerStats.DupCopyDrops.Add(1)
+	}
+}
+
+func recordPacketDrop(stats *Stats, peerStats *PeerStats, p outboundPacket) {
+	if p.subType == SubDualIP && p.copyIndex == 1 {
+		addDupCopyDrop(stats, peerStats)
+		return
+	}
+	addUniqueDrop(stats, peerStats)
+}
+
+func slotCanDualSend(slot *laneSlot, cfg Config, pktLen int) bool {
+	if slot != nil && slot.shaper != nil {
+		return slot.shaper.CanDualSend(pktLen)
+	}
+	return canDualSend(cfg.TFC.Profile, cfg.TFC.packCap(), pktLen)
+}
+
+func isSlotStalled(s *laneSlot) bool {
+	if s == nil {
+		return true
+	}
+	lc := s.active.Load()
+	if lc == nil || lc.draining.Load() || lc.closed.Load() {
+		return true
+	}
+	if m := lc.latestMetrics(); m != nil && m.Sample.Valid && m.Stalled {
+		return true
+	}
+	if inFlight, age := lc.currentWriteAge(time.Now()); inFlight {
+		thresh := 200 * time.Millisecond
+		if s.health != nil {
+			if rtt2 := 2 * s.health.RTT(); rtt2 > thresh {
+				thresh = rtt2
+			}
+		}
+		if age >= thresh {
+			return true
+		}
+	}
+	return false
+}
+
+func slotScheduleSample(s *laneSlot, v RouteView, now time.Time) LaneScheduleSample {
+	h := s.health
+	snap := h.Snapshot()
+	srtt := snap.RTT
+	h.mu.Lock()
+	rttVar := h.rttVar
+	h.mu.Unlock()
+
+	lc := s.active.Load()
+	var (
+		notsent     uint64
+		effRate     float64
+		retrans     float64
+		ackStallAge time.Duration
+		stalled     bool
+		congested   bool
+		hasInflight bool
+		writeAge    time.Duration
+	)
+	if lc != nil {
+		if inFlight, age := lc.currentWriteAge(now); inFlight {
+			writeAge = age
+			hasInflight = true
+		}
+		if m := lc.latestMetrics(); m != nil && m.Sample.Valid {
+			if m.Sample.SRTT() > 0 && (srtt == 0 || m.Sample.SRTT() > srtt) {
+				srtt = m.Sample.SRTT()
+			}
+			if m.Sample.RTTVar() > rttVar {
+				rttVar = m.Sample.RTTVar()
+			}
+			notsent = uint64(m.Sample.NotsentBytes)
+			effRate = m.EffectiveRateBps
+			if effRate <= 0 {
+				effRate = m.DeliveryRateBps
+			}
+			retrans = m.RetransRatio
+			ackStallAge = m.AckStallAge
+			stalled = m.Stalled
+			congested = m.Congested
+			hasInflight = hasInflight || m.TxOutstanding
+		}
+	}
+	pendingBytes := uint64(max(int64(0), s.queue.Load().pending.Load()))
+	if pendingBytes > 0 {
+		hasInflight = true
+	}
+	oldestWait := time.Duration(s.queue.Load().oldestWaitMs(now) * float64(time.Millisecond))
+	healthy := lc != nil && !lc.draining.Load() && !lc.closed.Load() && snap.State == LaneHealthy && !stalled
+
+	return LaneScheduleSample{
+		LaneID:              s.id,
+		PathID:              v.PathID,
+		Generation:          v.Generation,
+		SRTT:                srtt,
+		RTTVar:              rttVar,
+		OldestQueueWait:     oldestWait,
+		WriteAge:            writeAge,
+		PendingPayloadBytes: pendingBytes,
+		NotsentBytes:        notsent,
+		EffectiveRateBps:    effRate,
+		RetransRatio:        retrans,
+		AckStallAge:         ackStallAge,
+		Stalled:             stalled,
+		Congested:           congested,
+		Healthy:             healthy,
+		HasInflightOrQueued: hasInflight,
+	}
+}
+
+func maybeMigrateGraduatedFlow(
+	v RouteView,
+	lanes []*laneSlot,
+	flowPin *FlowCoherencyTable,
+	flowSched *FlowMigrationEvaluator,
+	meta PacketMeta,
+	key FlowKey,
+	pktLen int,
+	now time.Time,
+	stats *Stats,
+	peerStats *PeerStats,
+) {
+	if meta.Proto != ProtoTCP || meta.Fragmented || meta.IsExpress || meta.IsControl || key.IsZero() || len(v.Bulk) < 2 {
+		return
+	}
+	curLaneID, prevDataTx, lastMig, isGrad := flowPin.LookupGraduated(key, meta.SymFlowHash, now)
+	if !isGrad || curLaneID < 0 || curLaneID >= len(lanes) {
+		return
+	}
+	curSlot := v.lane(curLaneID)
+	if curSlot == nil || !curSlot.bulkRole(v.PathID) {
+		return
+	}
+
+	var sampleBuf [MaxLayoutLanesV13]LaneScheduleSample
+	samples := sampleBuf[:0]
+	for _, bs := range v.Bulk {
+		samples = append(samples, slotScheduleSample(bs, v, now))
+	}
+
+	appDrained := curSlot.queue.Load().pending.Load() == 0
+	oldProgress := false
+	if lc := curSlot.active.Load(); lc != nil {
+		if m := lc.latestMetrics(); m != nil && m.Sample.Valid {
+			oldProgress = m.TxProgress || (!m.LastAckProgress.IsZero() && now.Sub(m.LastAckProgress) < 250*time.Millisecond)
+		}
+	}
+
+	dec := flowSched.Evaluate(FlowMigrationInput{
+		Key:             key,
+		PathID:          v.PathID,
+		Generation:      v.Generation,
+		Graduated:       true,
+		CurrentLaneID:   curLaneID,
+		LastDataTx:      prevDataTx,
+		LastMigration:   lastMig,
+		PacketBytes:     pktLen,
+		FragInProgress:  curSlot.hasOpenTxFrag(),
+		AppQueueDrained: appDrained,
+		OldLaneProgress: oldProgress,
+	}, samples, now)
+
+	if !dec.ShouldMigrate || dec.ToLaneID == curLaneID {
+		return
+	}
+	targetSlot := v.lane(dec.ToLaneID)
+	if targetSlot == nil || !targetSlot.bulkRole(v.PathID) {
+		return
+	}
+	if flowPin.MigrateBulk(key, meta.SymFlowHash, curLaneID, dec.ToLaneID, now) {
+		if stats != nil {
+			stats.FlowMigrations.Add(1)
+			if dec.Reason != MigrationFlowletETA {
+				stats.EmergencyMigrations.Add(1)
+			}
+		}
+		if peerStats != nil {
+			peerStats.FlowMigrations.Add(1)
+			if dec.Reason != MigrationFlowletETA {
+				peerStats.EmergencyMigrations.Add(1)
+			}
+		}
+	}
+}
+
+func pathQualityConfigFromFailover(f EntryFailoverConfig) PathQualityConfig {
+	cfg := DefaultPathQualityConfig()
+	if d := f.SoftDegradeWindow.Duration(); d > 0 {
+		cfg.SoftDegradedHoldDuration = d
+		if d < cfg.SuspectHoldDuration {
+			cfg.SuspectHoldDuration = max(time.Millisecond, d/2)
+		}
+	}
+	if d := f.QualityWindow.Duration(); d > 0 {
+		cfg.ShortWindow = d
+	}
+	if d := f.SoftSwitchHold.Duration(); d > 0 {
+		cfg.SoftSwitchHold = d
+	}
+	if d := f.StandbyFreshness.Duration(); d > 0 {
+		cfg.StandbyFreshness = d
+	}
+	if d := f.RecoveryStableWindow.Duration(); d > 0 {
+		cfg.RecoveryStableWindow = d
+	}
+	if r := f.PromotionGainRatio; r > 0 {
+		if r < 1.0 {
+			cfg.PromoteCostRatio = r
+		} else if r > 1.0 {
+			cfg.PromoteCostRatio = 1.0 / r
+		}
+	}
+	if ms := f.PromotionGainMs; ms > 0 {
+		cfg.PromoteMinCostDelta = ms
+	}
+	return cfg
+}
+
+func (s TCPMetricsSettings) intervalFor(active, suspect, hotStandby bool) time.Duration {
+	if suspect && s.SuspectInterval > 0 {
+		return s.SuspectInterval.Duration()
+	}
+	if active && s.ActiveInterval > 0 {
+		return s.ActiveInterval.Duration()
+	}
+	if hotStandby && s.HotStandbyInterval > 0 {
+		return s.HotStandbyInterval.Duration()
+	}
+	if s.IdleInterval > 0 {
+		return s.IdleInterval.Duration()
+	}
+	return TCPMetricsSamplingInterval(active, suspect, hotStandby)
+}
+
+func metricsBaseTick(s TCPMetricsSettings) time.Duration {
+	tick := TCPMetricsIntervalSuspect
+	for _, d := range []time.Duration{
+		s.SuspectInterval.Duration(),
+		s.ActiveInterval.Duration(),
+		s.IdleInterval.Duration(),
+	} {
+		if d > 0 && d < tick {
+			tick = d
+		}
+	}
+	if tick < 20*time.Millisecond {
+		tick = 20 * time.Millisecond
+	}
+	return tick
+}
+
+func (e *Engine) transportForPath(pathID uint8) string {
+	if pathID != 0 && e.entryMgr != nil {
+		if entry := e.entryFor(pathID); entry.Transport != "" {
+			return entry.Transport
+		}
+	}
+	return e.cfg.Transport
+}
+
+func (e *Engine) getOrCreateBlockBudget(pathID uint8) *PathBlockBudget {
+	e.budgetMu.Lock()
+	defer e.budgetMu.Unlock()
+	if e.blockBudgets == nil {
+		e.blockBudgets = make(map[uint8]*PathBlockBudget)
+	}
+	pbb, ok := e.blockBudgets[pathID]
+	if !ok {
+		pbb = NewPathBlockBudget(pathID, e.transportForPath(pathID), e.cfg.TFC.MSSAlignment, e.cfg.TFC.packCap(), e.cfg.TFC.Buckets)
+		e.blockBudgets[pathID] = pbb
+	}
+	return pbb
+}
+
+func (e *Engine) syncSlotBlockBudget(slot *laneSlot, pathID uint8) {
+	if slot == nil || slot.shaper == nil || e.cfg.TFC.MSSAlignment == MSSAlignmentOff {
+		return
+	}
+	e.budgetMu.Lock()
+	pbb := e.blockBudgets[pathID]
+	e.budgetMu.Unlock()
+	if pbb == nil {
+		return
+	}
+	b := pbb.Current()
+	if b.Revision > 0 && slot.budgetRevision.Load() != b.Revision {
+		if err := slot.shaper.SetDynamicBudget(b.AlignedCap, b.LegacyCap, b.Buckets); err == nil {
+			slot.budgetRevision.Store(b.Revision)
+		}
+	}
+}
+
+func (e *Engine) removeLaneFromBlockBudget(pathID uint8, laneID int, now time.Time) {
+	e.budgetMu.Lock()
+	pbb := e.blockBudgets[pathID]
+	e.budgetMu.Unlock()
+	if pbb == nil {
+		return
+	}
+	if b, changed := pbb.RemoveLane(laneID, now); changed {
+		applyBudgetToPathLanes(e.lanes, e.cfg.layout, pathID, b)
+	}
+}
+
+func (e *Engine) resetBlockBudgets() {
+	e.budgetMu.Lock()
+	for _, pbb := range e.blockBudgets {
+		pbb.Reset()
+	}
+	e.budgetMu.Unlock()
+	for _, s := range e.lanes {
+		s.budgetRevision.Store(0)
+	}
+}
+
+func applyBudgetToPathLanes(lanes []*laneSlot, layout *PathLayout, pathID uint8, b BlockBudget) {
+	if b.Revision == 0 {
+		return
+	}
+	for _, s := range lanes {
+		if s == nil || s.shaper == nil {
+			continue
+		}
+		matches := pathID == 0 && layout == nil
+		if !matches && layout != nil && s.id >= 0 && s.id < len(layout.Lanes) {
+			matches = layout.Lanes[s.id].PathID == pathID
+		}
+		if !matches {
+			if lc := s.active.Load(); lc != nil && lc.pathID == pathID {
+				matches = true
+			}
+		}
+		if !matches || s.budgetRevision.Load() == b.Revision {
+			continue
+		}
+		if err := s.shaper.SetDynamicBudget(b.AlignedCap, b.LegacyCap, b.Buckets); err == nil {
+			s.budgetRevision.Store(b.Revision)
+		}
+	}
+}
+
+func sampleSlotTCPMetrics(
+	slot *laneSlot,
+	lc *laneConn,
+	cfg Config,
+	readFn func(net.Conn) (TCPSample, error),
+	getBudget func(uint8) *PathBlockBudget,
+	lanes []*laneSlot,
+	layout *PathLayout,
+	activePathID uint8,
+	now time.Time,
+) (LaneMetrics, bool) {
+	if slot == nil || lc == nil || lc.closed.Load() || lc.draining.Load() || lc.conn == nil || lc.tcpTracker == nil || readFn == nil {
+		return LaneMetrics{}, false
+	}
+	writeInFlight, writeAge := lc.currentWriteAge(now)
+	prev := lc.latestMetrics()
+	suspect := (writeInFlight && writeAge >= 100*time.Millisecond) ||
+		slot.health.State() == LaneDegraded ||
+		(prev != nil && (prev.Stalled || prev.Congested || prev.AckStallAge > 0))
+	hotStandby := lc.pathID != 0 && activePathID != 0 && lc.pathID != activePathID
+	active := writeInFlight ||
+		slot.queue.Load().pending.Load() > 0 ||
+		now.Sub(time.Unix(0, lc.lastActive.Load())) < 2*time.Second
+	cadence := cfg.TCPMetrics.intervalFor(active, suspect, hotStandby)
+	if lastAt := lc.lastSampleAt.Load(); lastAt != 0 && now.Sub(time.Unix(0, lastAt)) < cadence {
+		return LaneMetrics{}, false
+	}
+	lc.lastSampleAt.Store(now.UnixNano())
+
+	sample, err := readFn(lc.conn.RawConn())
+	if err != nil || !sample.Valid {
+		return LaneMetrics{}, false
+	}
+	if sample.At.IsZero() {
+		sample.At = now
+	}
+	m := lc.tcpTracker.Update(sample, writeInFlight, writeAge)
+	mc := m
+	lc.metrics.Store(&mc)
+
+	// Feed TCP forward-progress hints into LaneHealth without holding locks over syscalls.
+	slot.mu.Lock()
+	if slot.current(lc) {
+		slot.health.UpdateTCPHint(TCPProgressHint{
+			Valid:           m.Sample.Valid,
+			SRTT:            m.Sample.SRTT(),
+			RTTVar:          m.Sample.RTTVar(),
+			RTO:             m.Sample.RTO(),
+			QueueDelay:      m.KernelQueueDelay,
+			TxOutstanding:   m.TxOutstanding,
+			LastAckProgress: m.LastAckProgress,
+			RxProgress:      m.RxProgress,
+			RetransRatio:    m.RetransRatio,
+		})
+	}
+	slot.mu.Unlock()
+
+	// Dynamic outer MSS block budget alignment (between batches, no open fragment chain).
+	if !lc.connectIPMode && m.Sample.MSS > 0 && cfg.TFC.MSSAlignment != MSSAlignmentOff && getBudget != nil {
+		if pbb := getBudget(lc.pathID); pbb != nil {
+			budget, changed := pbb.ObserveLaneMSS(slot.id, int(m.Sample.MSS), now)
+			if changed || (budget.Revision > 0 && slot.budgetRevision.Load() != budget.Revision) {
+				applyBudgetToPathLanes(lanes, layout, lc.pathID, budget)
+			}
+		}
+	}
+
+	// Rate-limited dynamic TCP_NOTSENT_LOWAT (<= 1/s, >25% delta, Bulk lanes only).
+	if cfg.DynamicNotsentLowat && slot.bulkRole(lc.pathID) && m.EffectiveRateBps > 0 {
+		lastLowatAt := lc.lastLowatAt.Load()
+		if lastLowatAt == 0 || now.Sub(time.Unix(0, lastLowatAt)) >= time.Second {
+			cur := int(lc.currentLowat.Load())
+			if newLowat, changed := DynamicNotsentLowat(m.EffectiveRateBps, cur); changed {
+				if err := UpdateNotsentLowat(lc.conn.RawConn(), newLowat); err == nil {
+					lc.currentLowat.Store(int64(newLowat))
+					lc.lastLowatAt.Store(now.UnixNano())
+				}
+			}
+		}
+	}
+
+	// Keep dynamic non-ECT DRR byte caps aligned with effective rate.
+	if slot.bulkRole(lc.pathID) && slot.fairQ != nil && m.EffectiveRateBps > 0 {
+		_, hardBytes := ComputeQueueBudgets(m.EffectiveRateBps)
+		slot.fairQ.UpdateCaps(hardBytes, cfg.BulkQueueCap)
+	}
+
+	return m, true
+}
+
+func (e *Engine) clientMetricsLoop(ctx context.Context) {
+	tick := metricsBaseTick(e.cfg.TCPMetrics)
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			if e.cfg.TCPMetrics.Enabled {
+				activePath := uint8(e.sendPath.Load())
+				for _, slot := range e.lanes {
+					lc := slot.active.Load()
+					if lc == nil {
+						continue
+					}
+					sampleSlotTCPMetrics(slot, lc, e.cfg, e.readTCPSample, e.getOrCreateBlockBudget, e.lanes, e.cfg.layout, activePath, now)
+				}
+			}
+			if e.layered() && e.pathQuality != nil {
+				e.maybeRecordPathQualitySamples(now)
+			}
+		}
+	}
+}
+
+func (e *Engine) maybeRecordPathQualitySamples(now time.Time) {
+	if !e.layered() || e.pathQuality == nil || e.cfg.layout == nil {
+		return
+	}
+	period := time.Second
+	if qw := e.cfg.EntryFailover.QualityWindow.Duration(); qw > 0 && qw/4 < period {
+		period = qw / 4
+		if period < 50*time.Millisecond {
+			period = 50 * time.Millisecond
+		}
+	}
+	last := e.lastPathQualitySample.Load()
+	if last != 0 && now.Sub(time.Unix(0, last)) < period {
+		return
+	}
+	if !e.lastPathQualitySample.CompareAndSwap(last, now.UnixNano()) {
+		return
+	}
+
+	e.pathMu.Lock()
+	activePathID := e.path.ActivePathID
+	warmFailed := e.warm.failed
+	e.pathMu.Unlock()
+
+	for pathID, slotIDs := range e.cfg.layout.ByPath {
+		var (
+			srttSum, minRTT, rttVarSum time.Duration
+			rttCnt                     int
+			queueP95Max                time.Duration
+			dRetrans, dSegs            uint64
+			retransHintSum             float64
+			retransHintCnt             int
+			delivBps, goodputBps       float64
+			stalledLanes               int
+			healthyBulk, totalBulk     int
+			anyActiveDemand            bool
+			anyNonAppLimited           bool
+			anyValidTCP                bool
+			anyVerified                bool
+		)
+		for _, id := range slotIDs {
+			s := e.lanes[id]
+			if s.isBulk {
+				totalBulk++
+			}
+			lc := s.active.Load()
+			if lc == nil || lc.draining.Load() || lc.closed.Load() {
+				continue
+			}
+			hSnap := s.health.Snapshot()
+			if lc.Verified() && hSnap.State != LaneBlackholed {
+				anyVerified = true
+			}
+			if q := time.Duration(hSnap.SojournP95Ms * float64(time.Millisecond)); q > queueP95Max {
+				queueP95Max = q
+			}
+			s.health.mu.Lock()
+			hVar := s.health.rttVar
+			s.health.mu.Unlock()
+
+			laneSRTT := hSnap.RTT
+			laneRTTVar := hVar
+			laneStalled := false
+			if inFlight, age := lc.currentWriteAge(now); inFlight {
+				anyActiveDemand = true
+				if age >= max(200*time.Millisecond, 2*laneSRTT) {
+					laneStalled = true
+				}
+			}
+			if s.queue.Load().pending.Load() > 0 {
+				anyActiveDemand = true
+			}
+
+			if m := lc.latestMetrics(); m != nil && m.Sample.Valid {
+				anyValidTCP = true
+				if m.Sample.SRTT() > 0 {
+					laneSRTT = m.Sample.SRTT()
+				}
+				if m.Sample.RTTVar() > laneRTTVar {
+					laneRTTVar = m.Sample.RTTVar()
+				}
+				if m.Sample.MinRTT() > 0 && (minRTT == 0 || m.Sample.MinRTT() < minRTT) {
+					minRTT = m.Sample.MinRTT()
+				}
+				if m.KernelQueueDelay > queueP95Max {
+					queueP95Max = m.KernelQueueDelay
+				}
+				segs, ret := lc.consumePathRetransDelta(m.Sample)
+				dSegs += segs
+				dRetrans += ret
+				if m.RetransRatio > 0 {
+					retransHintSum += m.RetransRatio
+					retransHintCnt++
+				}
+				rate := m.EffectiveRateBps
+				if rate <= 0 {
+					rate = m.DeliveryRateBps
+				}
+				delivBps += rate
+				goodputBps += m.AckRateBps
+				if m.Stalled {
+					laneStalled = true
+				}
+				if m.TxOutstanding || m.AckRateBps > 0 || !m.AppLimited {
+					anyActiveDemand = true
+				}
+				if !m.AppLimited {
+					anyNonAppLimited = true
+				}
+			}
+
+			if laneSRTT > 0 {
+				srttSum += laneSRTT
+				rttVarSum += laneRTTVar
+				rttCnt++
+				if minRTT == 0 || laneSRTT < minRTT {
+					minRTT = laneSRTT
+				}
+			}
+			if laneStalled {
+				stalledLanes++
+			}
+			if s.isBulk && hSnap.State == LaneHealthy && !laneStalled && lc.Verified() {
+				healthyBulk++
+			}
+		}
+
+		// Do not mark intentionally idle or first-dialing standbys as Unavailable;
+		// only record Unavailable when activePath lost all verified lanes, an
+		// actual dial/probe failed, or a previously verified standby went down.
+		if !anyVerified && pathID != activePathID && !warmFailed[pathID] {
+			prevQ, hasPrev := e.pathQuality.Snapshot(pathID)
+			if !hasPrev || prevQ.State == PathUnknown {
+				continue
+			}
+			isIdleCold := e.entryFor(pathID).StandbyMode == StandbyCold
+			if e.useLanePlan() {
+				e.pathMu.Lock()
+				isIdleCold = pathID != activePathID && pathID != e.warm.hotPathID
+				e.pathMu.Unlock()
+			}
+			if isIdleCold {
+				continue
+			}
+		}
+
+		sample := PathTelemetrySample{
+			At:            now,
+			PathID:        pathID,
+			MinRTT:        minRTT,
+			QueueP95:      queueP95Max,
+			DeltaRetrans:  dRetrans,
+			DeltaDataSegs: dSegs,
+			DeliveryBps:   delivBps,
+			GoodputBps:    goodputBps,
+			StalledLanes:  stalledLanes,
+			HealthyBulk:   healthyBulk,
+			TotalBulk:     totalBulk,
+			ActiveDemand:  anyActiveDemand,
+			AppLimited:    !anyValidTCP || !anyNonAppLimited,
+			Verified:      anyVerified,
+			Unavailable:   !anyVerified,
+		}
+		if rttCnt > 0 {
+			sample.SRTT = srttSum / time.Duration(rttCnt)
+			sample.RTTVar = rttVarSum / time.Duration(rttCnt)
+		}
+		if dSegs == 0 && retransHintCnt > 0 {
+			sample.RetransRatioHint = retransHintSum / float64(retransHintCnt)
+		}
+		e.pathQuality.RecordSample(sample)
+	}
+}
+
+func (e *Engine) evaluateClientSoftReplace(ctx context.Context, now time.Time) {
+	if e.dormant != nil && e.dormant.IsDormant() {
+		return
+	}
+	softAfter := e.cfg.Health.EffectiveSoftReplaceAfter()
+
+	// Compute best healthy peer Bulk effective rate per pathID (for <40% comparison).
+	var peerBulkRate [5]float64
+	var healthyBulkCount [5]int
+	for _, s := range e.lanes {
+		lc := s.active.Load()
+		if lc == nil || lc.draining.Load() || lc.closed.Load() || !s.bulkRole(lc.pathID) {
+			continue
+		}
+		m := lc.latestMetrics()
+		if m == nil || !m.Sample.Valid || m.Stalled || s.health.State() != LaneHealthy {
+			continue
+		}
+		pid := lc.pathID
+		if int(pid) >= len(peerBulkRate) {
+			pid = 0
+		}
+		if m.RetransRatio <= 0.02 {
+			healthyBulkCount[pid]++
+			rate := m.EffectiveRateBps
+			if rate <= 0 {
+				rate = m.DeliveryRateBps
+			}
+			if rate > peerBulkRate[pid] {
+				peerBulkRate[pid] = rate
+			}
+		}
+	}
+
+	for _, s := range e.lanes {
+		lc := s.active.Load()
+		if lc == nil || lc.draining.Load() || lc.closed.Load() || s.rolling.Load() {
+			continue
+		}
+		m := lc.latestMetrics()
+		if m == nil || !m.Sample.Valid {
+			continue
+		}
+		// Condition 1: Unacknowledged/queued data with >= SoftReplaceAfter (2s) ACK stall.
+		if m.TxOutstanding && m.AckStallAge >= softAfter {
+			e.triggerLaneReplacement(ctx, s, lc, ReplaceWriteStall)
+			continue
+		}
+		// Condition 2: Bulk lane retrans > 2% for 10s with < 40% delivery vs healthy peer bulk.
+		pid := lc.pathID
+		if int(pid) >= len(peerBulkRate) {
+			pid = 0
+		}
+		rate := m.EffectiveRateBps
+		if rate <= 0 {
+			rate = m.DeliveryRateBps
+		}
+		if s.bulkRole(lc.pathID) && healthyBulkCount[pid] >= 1 && peerBulkRate[pid] > 0 &&
+			!m.AppLimited && m.RetransRatio > 0.02 && rate < 0.40*peerBulkRate[pid] {
+			since := lc.highLossSince.Load()
+			if since == 0 {
+				lc.highLossSince.Store(now.UnixNano())
+			} else if now.Sub(time.Unix(0, since)) >= 10*time.Second {
+				e.triggerLaneReplacement(ctx, s, lc, ReplaceHighLoss)
+			}
+		} else {
+			lc.highLossSince.Store(0)
+		}
+	}
 }

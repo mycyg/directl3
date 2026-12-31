@@ -17,6 +17,7 @@ type RouteView struct {
 	PathID         uint8
 	Express        *laneSlot
 	Bulk, Eligible []*laneSlot
+	PreferredBulk  []*laneSlot
 }
 
 func (v RouteView) epoch() PacketEpoch        { return PacketEpoch{v.SessionID, v.Generation, v.PathID} }
@@ -31,6 +32,50 @@ func (v RouteView) lane(id int) *laneSlot {
 }
 func (v RouteView) expressID(id int) bool    { return v.Express != nil && v.Express.id == id }
 func legacyView(lanes []*laneSlot) RouteView { return buildView(lanes, nil, PacketEpoch{}) }
+
+// BulkCandidates returns PreferredBulk (healthy, non-stalled same-path bulk
+// lanes) when non-empty, falling back cleanly to Bulk so scheduling never
+// starves when all bulk lanes are temporarily degraded or stalled.
+func (v RouteView) BulkCandidates() []*laneSlot {
+	if len(v.PreferredBulk) > 0 {
+		return v.PreferredBulk
+	}
+	return v.Bulk
+}
+
+// WithBulkFilter returns a copy of v whose PreferredBulk is further filtered by
+// an external stall predicate (e.g. TCP_INFO LaneMetrics.Stalled in Wave 2)
+// while remaining strictly confined to v.Bulk (single active PathID/Generation).
+func (v RouteView) WithBulkFilter(isStalled func(*laneSlot) bool) RouteView {
+	if isStalled == nil || len(v.Bulk) == 0 {
+		return v
+	}
+	pref := make([]*laneSlot, 0, len(v.Bulk))
+	for _, s := range v.Bulk {
+		if s.isPreferredBulk() && !isStalled(s) {
+			pref = append(pref, s)
+		}
+	}
+	v.PreferredBulk = pref
+	return v
+}
+
+func (s *laneSlot) isPreferredBulk() bool {
+	if s == nil || s.health == nil || s.health.State() != LaneHealthy {
+		return false
+	}
+	if blocked := time.Duration(s.writeBlocked.Load()); blocked > 0 {
+		thresh := max(200*time.Millisecond, 2*s.health.RTT())
+		if blocked >= thresh {
+			return false
+		}
+	}
+	if cap(s.sendCh) > 0 && len(s.sendCh) >= cap(s.sendCh) {
+		return false
+	}
+	return true
+}
+
 func buildView(lanes []*laneSlot, layout *PathLayout, epoch PacketEpoch) RouteView {
 	v := RouteView{SessionID: epoch.SessionID, Generation: epoch.Generation, PathID: epoch.PathID}
 	for _, s := range lanes {
@@ -40,6 +85,9 @@ func buildView(lanes []*laneSlot, layout *PathLayout, epoch PacketEpoch) RouteVi
 		v.Eligible = append(v.Eligible, s)
 		if s.bulkRole(v.PathID) {
 			v.Bulk = append(v.Bulk, s)
+			if s.isPreferredBulk() {
+				v.PreferredBulk = append(v.PreferredBulk, s)
+			}
 		} else {
 			v.Express = s
 		}
@@ -50,19 +98,25 @@ func (s *laneSlot) isBulkForSend() bool {
 	if lc := s.active.Load(); lc != nil {
 		return s.bulkRole(lc.pathID)
 	}
+	if r := LaneRole(s.dynamicRole.Load()); r != 0 {
+		return r == RoleBulk
+	}
 	return s.isBulk
 }
 func (s *laneSlot) bulkRole(path uint8) bool {
 	if path == 0 {
 		return s.id != 0
 	}
+	if r := LaneRole(s.dynamicRole.Load()); r != 0 {
+		return r == RoleBulk
+	}
 	return s.isBulk
 }
 func (e *Engine) viewLocked() RouteView {
 	if !e.layered() {
-		return buildView(e.lanes, nil, PacketEpoch{SessionID: e.SessionID()})
+		return buildView(e.lanes, nil, PacketEpoch{SessionID: e.SessionID()}).WithBulkFilter(isSlotStalled)
 	}
-	return buildView(e.lanes, e.cfg.layout, PacketEpoch{e.SessionID(), e.path.CommittedGen, uint8(e.sendPath.Load())})
+	return buildView(e.lanes, e.cfg.layout, PacketEpoch{e.SessionID(), e.path.CommittedGen, uint8(e.sendPath.Load())}).WithBulkFilter(isSlotStalled)
 }
 func (pc *PeerContext) viewLocked() RouteView {
 	var sid uint64
@@ -70,9 +124,9 @@ func (pc *PeerContext) viewLocked() RouteView {
 		sid = pc.dedup.SessionID()
 	}
 	if !pc.layered {
-		return buildView(pc.lanes, nil, PacketEpoch{SessionID: sid})
+		return buildView(pc.lanes, nil, PacketEpoch{SessionID: sid}).WithBulkFilter(isSlotStalled)
 	}
-	return buildView(pc.lanes, pc.cfg.layout, PacketEpoch{sid, pc.path.CommittedGen, pc.path.ActivePathID})
+	return buildView(pc.lanes, pc.layoutLocked(), PacketEpoch{sid, pc.path.CommittedGen, pc.path.ActivePathID}).WithBulkFilter(isSlotStalled)
 }
 func (v RouteView) express(hash uint32) *laneSlot {
 	if v.Express != nil {
@@ -81,9 +135,12 @@ func (v RouteView) express(hash uint32) *laneSlot {
 	if v.PathID == 0 && len(v.Bulk) > 0 {
 		return v.Bulk[0]
 	}
-	return scoredChoice(v.Bulk, nil, hash)
+	return scoredChoice(v.BulkCandidates(), nil, hash)
 }
 func (v RouteView) bulk(hash uint32) *laneSlot {
+	if len(v.PreferredBulk) > 0 {
+		return v.PreferredBulk[hash%uint32(len(v.PreferredBulk))]
+	}
 	if len(v.Bulk) == 0 {
 		return v.Express
 	}
@@ -108,7 +165,8 @@ func (v RouteView) learn(lanes []*laneSlot, tcp *FlowCoherencyTable, udp *udpFlo
 		udp.bind(m, now, v, s)
 	}
 	if m.Proto == ProtoTCP && tcp != nil {
-		tcp.observeInboundInternal(m.SymFlowHash, s.id, size, m.IsTCPSYN, dual, now, lanes, v)
+		key, _ := FlowKeyFromMeta(m)
+		tcp.observeInboundKey(key, m.SymFlowHash, s.id, size, m.IsTCPSYN, dual, now, lanes, v)
 	}
 }
 
@@ -121,11 +179,13 @@ func (v RouteView) choose(lanes []*laneSlot, tcp *FlowCoherencyTable, routes *da
 		return routes.udp.bind(m, now, v, nil), true
 	}
 	if m.Proto == ProtoTCP && tcp != nil {
-		if s, pin := tcp.pickOrPin(m.SymFlowHash, size, m.IsTCPSYN, m.IsTCPFINRST, now, lanes, v); pin {
+		key, _ := FlowKeyFromMeta(m)
+		isRSTOnly := (m.TCPFlags&TCPFlagRST) != 0 && (m.TCPFlags&TCPFlagFIN) == 0
+		if s, pin := tcp.pickOrPinKey(key, m.SymFlowHash, size, m.IsTCPSYN, m.IsTCPFINRST, isRSTOnly, now, lanes, v); pin {
 			return s, true
 		}
 		if !m.IsExpress {
-			if s := tcp.graduatedBulkLane(m.SymFlowHash, now, lanes, v); s != nil {
+			if s := tcp.graduatedBulkLaneKey(key, m.SymFlowHash, now, lanes, v); s != nil {
 				return s, false
 			}
 		}
@@ -133,17 +193,40 @@ func (v RouteView) choose(lanes []*laneSlot, tcp *FlowCoherencyTable, routes *da
 	if m.IsExpress {
 		return v.express(m.FlowHash), true
 	}
+	var chosen *laneSlot
 	if v.PathID == 0 {
-		// Preserve the v1.1 hash over configured slots when a Bulk is offline.
-		for i := 0; i < len(lanes)-1; i++ {
-			id := 1 + (SelectBulkLane(m.FlowHash, len(lanes))-1+i)%(len(lanes)-1)
-			if s := v.lane(id); s != nil {
-				return s, false
+		// Preserve the v1.1 hash over configured slots when the hashed bulk lane
+		// is preferred/healthy; otherwise deprioritize stalled lanes while healthy
+		// same-path Bulk lanes exist.
+		if len(v.PreferredBulk) > 0 {
+			for i := 0; i < len(lanes)-1; i++ {
+				id := 1 + (SelectBulkLane(m.FlowHash, len(lanes))-1+i)%(len(lanes)-1)
+				if s := v.lane(id); s != nil && slices.Contains(v.PreferredBulk, s) {
+					chosen = s
+					break
+				}
 			}
 		}
-		return v.Express, false
+		if chosen == nil {
+			for i := 0; i < len(lanes)-1; i++ {
+				id := 1 + (SelectBulkLane(m.FlowHash, len(lanes))-1+i)%(len(lanes)-1)
+				if s := v.lane(id); s != nil {
+					chosen = s
+					break
+				}
+			}
+		}
+		if chosen == nil {
+			chosen = v.Express
+		}
+	} else {
+		chosen = v.bulk(m.FlowHash)
 	}
-	return v.bulk(m.FlowHash), false
+	if m.Proto == ProtoTCP && tcp != nil && chosen != nil && chosen.bulkRole(v.PathID) {
+		key, _ := FlowKeyFromMeta(m)
+		tcp.bindGraduatedBulk(key, m.SymFlowHash, chosen.id, now)
+	}
+	return chosen, false
 }
 
 func (s *laneSlot) epochLocked() PacketEpoch {
@@ -169,7 +252,7 @@ func (s *laneSlot) matchesRoute(layout *PathLayout, epoch PacketEpoch) bool {
 	if layout == nil {
 		return epoch.PathID == 0
 	}
-	return epoch.PathID != 0 && layout.Lanes[s.id].PathID == epoch.PathID &&
+	return epoch.PathID != 0 && s.id >= 0 && s.id < len(layout.Lanes) && layout.Lanes[s.id].PathID == epoch.PathID &&
 		lc.sessionID == epoch.SessionID && lc.Verified()
 }
 func (s *laneSlot) eligibleLocked(epoch PacketEpoch) bool {
@@ -181,7 +264,7 @@ func (s *laneSlot) eligibleLocked(epoch PacketEpoch) bool {
 		layout = s.client.cfg.layout
 	}
 	if s.peer != nil && s.peer.layered {
-		layout = s.peer.cfg.layout
+		layout = s.peer.layoutLocked()
 	}
 	return s.matchesRoute(layout, epoch)
 }

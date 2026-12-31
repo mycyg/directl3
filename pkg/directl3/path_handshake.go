@@ -106,6 +106,7 @@ func (e *Engine) stageServer(pc *PeerContext, c TransportConn, r *FragReassemble
 		items, _, err := r.UnpackBlock(block)
 		if err != nil {
 			e.stats.FramingErrors.Add(1)
+			e.stats.RecordFramingErrorReason(FramingErrorReasonDecode)
 			return
 		}
 		for i, item := range items {
@@ -145,28 +146,54 @@ func (e *Engine) stageServer(pc *PeerContext, c TransportConn, r *FragReassemble
 	}
 }
 
+func (e *Engine) matchServerLayout(total uint8, digest uint32) (matched *PathLayout, totalOK bool) {
+	if e.cfg.layout != nil && digest == e.cfg.layout.Digest {
+		return e.cfg.layout, int(total) == len(e.cfg.layout.Lanes)
+	}
+	if e.cfg.compatLayoutV1 != nil && digest == e.cfg.compatLayoutV1.Digest {
+		return e.cfg.compatLayoutV1, int(total) == len(e.cfg.compatLayoutV1.Lanes)
+	}
+	return nil, false
+}
+
 // Only a matching formal lane reserves a candidate. A misplaced Lane 0
 // or a mismatched digest never enters the session publication path.
 func (e *Engine) verifyServer(pc *PeerContext, lc *laneConn, r *FragReassembler, ingress, total uint8, digest, seq uint32, stamp int64, stage *string) {
 	c, s, id, sid := lc.conn, lc.slot, lc.laneID, lc.sessionID
-	layout := e.cfg.layout
-	path := layout.Lanes[id].PathID
-	mismatch := digest != layout.Digest
-	probeOnly := path != ingress
-	if !mismatch && (int(total) != len(layout.Lanes) || (probeOnly && id != 0)) {
-		*stage = StageLaneValidate
-		return
+	matched, totalOK := e.matchServerLayout(total, digest)
+	mismatch := matched == nil
+	replyDigest := e.cfg.layout.Digest
+	var path uint8
+	var probeOnly bool
+	if !mismatch {
+		replyDigest = matched.Digest
+		if !totalOK || id < 0 || id >= len(matched.Lanes) {
+			*stage = StageLaneValidate
+			return
+		}
+		path = matched.Lanes[id].PathID
+		probeOnly = path != ingress
+		if probeOnly && id != 0 {
+			*stage = StageLaneValidate
+			return
+		}
 	}
 	pc.sessionMu.Lock()
 	active := uint8(0)
 	if pc.dedup.AcceptsSession(sid) {
 		active = pc.path.ActivePathID
+		// A live Peer session is strictly bound to one PathLayout version.
+		if !mismatch && pc.activeLayout != nil && pc.activeLayout != matched {
+			mismatch = true
+			replyDigest = pc.activeLayout.Digest
+		}
 	}
 	if !mismatch && !probeOnly {
 		if s.candidate != nil || pc.IsRevoked() || pc.dedup.IsRetiredSession(sid) || (pc.dedup.AcceptsSession(sid) && !pc.layered) {
 			pc.sessionMu.Unlock()
 			return
 		}
+		lc.layout = matched
 		lc.pathID = path
 		s.candidate = lc
 		lc.ready.Store(uint32(Attached))
@@ -174,7 +201,7 @@ func (e *Engine) verifyServer(pc *PeerContext, lc *laneConn, r *FragReassembler,
 	pc.sessionMu.Unlock()
 	// Read Ping before replying so even an unbuffered full-duplex transport
 	// can carry the three independent client blocks without crossed writes.
-	if lc.sendPath(PathCAPAck, active, layout.Digest) != nil {
+	if lc.sendPath(PathCAPAck, active, replyDigest) != nil {
 		return
 	}
 	if mismatch {
@@ -262,18 +289,56 @@ func (e *Engine) negotiateOwned(ctx context.Context, s *laneSlot, entry EntryCon
 	lc.pathID = e.cfg.layout.Lanes[s.id].PathID
 	s.candidate = lc
 	e.pathMu.Unlock()
+	var oldInstanceID uint64
+	if old != nil {
+		oldInstanceID = old.connInstanceID
+	}
 	r := NewFragReassembler(MaxPayloadSize)
-	err = e.verifyClient(ctx, lc, old, entry, probe, baseline, r)
+	var finalAuthorized bool
+	err = e.verifyClient(ctx, lc, old, entry, probe, baseline, r, &finalAuthorized)
 	legacy := errors.Is(err, errLegacy)
 	if err != nil && !legacy {
 		if ctx.Err() == nil && !errors.Is(err, errProbeOnly) && !errors.Is(err, errValidation) {
+			if errors.Is(err, ErrTopologyMismatch) && e.pathQuality != nil && entry.PathID != 0 {
+				e.pathQuality.RecordTopologyConflict(entry.PathID, true)
+			}
 			e.dialFailure(entry.PathID, errorStage(err, StageCapability))
+		}
+		if old != nil && ctx.Err() == nil && !errors.Is(err, errProbeOnly) {
+			e.stats.RecordReconnectReason(ReconnectReasonMBBFailure)
+		}
+		if finalAuthorized && old != nil {
+			// Server was already authorized to publish the replacement, yet
+			// Pong #2 failed/timed out. Do not assume old is still active on
+			// server: detach old matching exact connInstanceID, let old drain
+			// cleanly, and signal immediate recovery on this slot.
+			e.stats.ReplaceRecoveryRequired.Add(1)
+			var recoverOld *laneConn
+			e.pathMu.Lock()
+			if cur := s.active.Load(); cur != nil && cur == old && cur.connInstanceID == oldInstanceID {
+				cur.draining.Store(true)
+				if s.disconnectLocked(cur) {
+					recoverOld = cur
+				}
+			}
+			e.pathMu.Unlock()
+			if recoverOld != nil {
+				e.refreshClientActiveLaneCount()
+				go e.drainAndClose(ctx, recoverOld)
+			}
+			if ctx.Err() == nil && e.clientLaneShouldBeOpen(s) {
+				select {
+				case s.reconnectCh <- struct{}{}:
+				default:
+				}
+			}
 		}
 		return err
 	}
 	if err = lc.conn.SetReadDeadline(time.Time{}); err != nil {
 		return err
 	}
+	wasPlannedReplace := old != nil
 	e.pathMu.Lock()
 	// After Exit commits, EOF on the old socket may race Pong #2.
 	// A vacant slot is safe to fill, a different incumbent is not.
@@ -292,6 +357,10 @@ func (e *Engine) negotiateOwned(ctx context.Context, s *laneSlot, entry EntryCon
 	}
 	lc.onWriteError = func() { e.detachClientConnOnError(ctx, s, lc) }
 	s.installLocked(lc, e.dormant.IsDormant())
+	if wasPlannedReplace {
+		e.stats.ReplaceClientConfirmed.Add(1)
+	}
+	e.syncSlotBlockBudget(s, lc.pathID)
 	e.verifiedLocked(entry.PathID)
 	if e.waking && e.activeRestoredLocked() {
 		e.waking = false
@@ -319,7 +388,7 @@ func (e *Engine) installable(ctx context.Context, lc, old *laneConn) bool {
 
 var errLegacy = errors.New("ordered legacy Pong")
 
-func (e *Engine) verifyClient(ctx context.Context, lc, old *laneConn, entry EntryConfig, probe bool, baseline uint32, r *FragReassembler) (failure error) {
+func (e *Engine) verifyClient(ctx context.Context, lc, old *laneConn, entry EntryConfig, probe bool, baseline uint32, r *FragReassembler, finalAuthorized *bool) (failure error) {
 	stage := StageCapability
 	defer func() {
 		if failure != nil && failure != errLegacy && failure != errProbeOnly {
@@ -424,8 +493,13 @@ func (e *Engine) verifyClient(ctx context.Context, lc, old *laneConn, entry Entr
 				valid := e.installable(ctx, lc, old) && (old == nil || !e.stats.CommonFailure.Load())
 				// A shadow dial can span a protection or reclamation decision.
 				// Recheck before the final Pong authorizes Exit publication.
-				if baseline != 0 && entry.StandbyMode == StandbyCold && entry.PathID != e.path.ActivePathID && e.sendPath.Load() != 0 {
-					valid = valid && e.warm.requested[entry.PathID] && !e.stats.CommonFailure.Load()
+				if baseline != 0 && entry.PathID != e.path.ActivePathID && e.sendPath.Load() != 0 {
+					if e.useLanePlan() {
+						plan := e.currentLanePlanLocked()
+						valid = valid && plan.ShouldBeOpen(lc.laneID) && !e.stats.CommonFailure.Load()
+					} else if entry.StandbyMode == StandbyCold {
+						valid = valid && e.warm.requested[entry.PathID] && !e.stats.CommonFailure.Load()
+					}
 				}
 				e.pathMu.Unlock()
 				if !valid {
@@ -436,6 +510,9 @@ func (e *Engine) verifyClient(ctx context.Context, lc, old *laneConn, entry Entr
 				}
 				if old != nil {
 					final = true
+					if finalAuthorized != nil {
+						*finalAuthorized = true
+					}
 					if err = lc.challenge(); err != nil {
 						return err
 					}

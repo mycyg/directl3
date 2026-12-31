@@ -93,12 +93,20 @@ func (pc *PeerContext) acceptSet(lc *laneConn, m CtrlPathStateMsg) (CtrlPathStat
 		if p.ActivePathID != m.PathID {
 			if p.ActivePathID != 0 {
 				pc.flowPin.Reset()
+				if pc.flowSched != nil {
+					pc.flowSched.Reset()
+				}
+				if pc.dupTracker != nil {
+					pc.dupTracker.Reset()
+				}
 				pc.datagramRoutes = datagramRoutes{}
 			}
 			pc.previousPath = drainingPath{p.ActivePathID, time.Now().Add(pc.cfg.DrainMax.Duration())}
 		}
 		p.ActivePathID, p.CommittedGen = m.PathID, m.Value
 		pc.sendPath.Store(uint32(m.PathID))
+		pc.telemetrySeq.Store(0)
+		pc.lastTelemetryAt.Store(0)
 		pc.refreshLocked(time.Now())
 	case m.Value == p.CommittedGen && m.PathID != p.ActivePathID:
 		pc.engine.stats.PathConflicts.Add(1)
@@ -162,22 +170,43 @@ func (e *Engine) acceptAck(lc *laneConn, m CtrlPathStateMsg) {
 		e.pathMu.Unlock()
 		return
 	}
+	now := time.Now()
+	prevActive := p.ActivePathID
 	if p.ActivePathID != m.PathID {
 		e.warm.checking = nil
 		e.warm.review = nil
 		e.warm.alerted = false
 		e.warm.stableSince = time.Time{}
 		clear(e.warm.queueSince[:])
-		e.previousPath = drainingPath{p.ActivePathID, time.Now().Add(e.cfg.DrainMax.Duration())}
+		e.warm.lastSwitchAt = now
+		e.warm.preSwitchTarget = 0
+		if e.useLanePlan() {
+			e.warm.requested = [5]bool{}
+			e.warm.failed[m.PathID] = false
+		}
+		e.previousPath = drainingPath{p.ActivePathID, now.Add(e.cfg.DrainMax.Duration())}
 		e.flowPin.Reset()
+		if e.flowSched != nil {
+			e.flowSched.Reset()
+		}
+		if e.dupTracker != nil {
+			e.dupTracker.Reset()
+		}
 		e.datagramRoutes = datagramRoutes{}
 	}
+	clear(e.lastTelemetrySeq[:])
 	p.ActivePathID, p.CommittedGen, p.Pending = m.PathID, m.Value, nil
 	e.restarting = false
 	e.entryMgr.commitPath(m.PathID)
 	e.sendPath.Store(uint32(m.PathID))
+	if e.useLanePlan() {
+		e.recomputeLanePlanLocked()
+	}
 	e.waking = e.waking && !e.activeRestoredLocked()
-	e.refreshLocked(time.Now())
+	e.refreshLocked(now)
+	if prevActive != 0 && prevActive != m.PathID && e.pathQuality != nil {
+		e.pathQuality.RecordSwitch(prevActive, m.PathID, now)
+	}
 	for _, pkt := range e.heldRetry {
 		pkt.release()
 		for _, s := range e.lanes {
@@ -218,7 +247,20 @@ func (e *Engine) issueLocked(lc *laneConn) {
 		e.warm = warmupState{}
 		e.restarting = false
 		e.previousPath = drainingPath{}
+		e.negotiatedFeatures.Store(0)
+		clear(e.lastTelemetrySeq[:])
+		e.cancelActiveProbe()
 		e.flowPin.Reset()
+		if e.flowSched != nil {
+			e.flowSched.Reset()
+		}
+		if e.dupTracker != nil {
+			e.dupTracker.Reset()
+		}
+		if e.pathQuality != nil {
+			e.pathQuality.Reset()
+		}
+		e.resetBlockBudgets()
 		e.datagramRoutes = datagramRoutes{}
 		e.clearHeldLocked()
 		for _, s := range e.lanes {

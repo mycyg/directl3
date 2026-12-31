@@ -12,3 +12,11 @@ import (
 func tuneTCPPlatform(tc *net.TCPConn, _ SocketTuneConfig) {
 	_ = tc.SetKeepAlivePeriod(30 * time.Second)
 }
+
+func updateNotsentLowatPlatform(_ *net.TCPConn, _ int) error {
+	return nil
+}
+
+func readTCPCongestionPlatform(_ *net.TCPConn) string {
+	return ""
+}

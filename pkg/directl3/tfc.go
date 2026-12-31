@@ -44,7 +44,55 @@ const (
 	DefaultTFCCBRStepMin     = 15 * time.Second
 	DefaultTFCCBRStepMax     = 30 * time.Second
 	DefaultTFCQueueCap       = 256
+	DefaultTFCACKQueueCap    = 32
+	DefaultTFCMaxACKBurst    = 8
+	DefaultChaffRecoveryTime = 5 * time.Second
 )
+
+// ChaffState represents the congestion-aware Adaptive Gap Chaff operating level.
+type ChaffState uint8
+
+const (
+	ChaffNormal ChaffState = iota
+	ChaffReduced
+	ChaffSuppressed
+)
+
+func (c ChaffState) String() string {
+	switch c {
+	case ChaffNormal:
+		return "normal"
+	case ChaffReduced:
+		return "reduced"
+	case ChaffSuppressed:
+		return "suppressed"
+	default:
+		return "unknown"
+	}
+}
+
+// ShaperPressure supplies live congestion/loss/budget signals to TFCShaper's
+// Adaptive Gap Chaff controller without coupling tfc.go to TCP_INFO or path state.
+type ShaperPressure struct {
+	RetransRatio     float64       // Recent outer TCP retransmission ratio (0.015 = 1.5%)
+	OldestQueueWait  time.Duration // Oldest pending app-layer queue wait
+	KernelQueueDelay time.Duration // Estimated outer TCP unsent kernel queue delay
+	ExpansionRatio   float64       // Recent 10s TFC expansion ratio (0 = unknown)
+	Stalled          bool          // Lane forward ACK progress stalled
+	PathSuspect      bool          // Active path in Suspect state
+	PathSoftDegraded bool          // Active path in SoftDegraded state
+	PathSwitching    bool          // Active path switch in progress
+	Draining         bool          // Underlying lane connection is draining
+	SendQueuePending int           // Pending packets in outer sendCh/ackCh outside TFCShaper
+}
+
+// BlockCapOverride describes a dynamic dual-cap block budget applied to
+// TFCPacker / TFCShaper between batches when no fragment chain is open.
+type BlockCapOverride struct {
+	AlignedCap int
+	LegacyCap  int
+	Buckets    []int
+}
 
 // DefaultStealthBuckets returns a fresh copy of the default stealth-bucket
 // coarse quantization sizes (all <= DefaultTFCMaxBlock).
@@ -90,6 +138,11 @@ type TFCConfig struct {
 
 	// Bounded input queue capacity for TFCShaper (default 256).
 	QueueCap int
+
+	// DirectL3 v1.3 Phase 1 adaptive shaping & outer MSS alignment controls.
+	MSSAlignment        string  // "preserve-ip" (default), "unified-mtu", or "off"
+	AdaptiveGapChaff    bool    // Suppress/reduce stealth-bucket gap chaff under loss/congestion (default true)
+	BulkExpansionTarget float64 // Target bulk expansion ratio hint (default 1.12)
 }
 
 // DefaultTFCConfig returns the default stealth-bucket TFC configuration.
@@ -108,6 +161,9 @@ func DefaultTFCConfig() TFCConfig {
 		CBRStepIntervalMin:  DefaultTFCCBRStepMin,
 		CBRStepIntervalMax:  DefaultTFCCBRStepMax,
 		QueueCap:            DefaultTFCQueueCap,
+		MSSAlignment:        MSSAlignmentPreserveIP,
+		AdaptiveGapChaff:    true,
+		BulkExpansionTarget: 1.12,
 	}
 }
 
@@ -139,6 +195,18 @@ func (c *TFCConfig) NormalizeAndValidate() error {
 
 	if c.QueueCap <= 0 {
 		c.QueueCap = DefaultTFCQueueCap
+	}
+
+	switch c.MSSAlignment {
+	case "":
+		c.MSSAlignment = MSSAlignmentPreserveIP
+	case MSSAlignmentPreserveIP, MSSAlignmentUnifiedMTU, MSSAlignmentOff:
+	default:
+		return fmt.Errorf("invalid tfc mss_alignment %q: must be %q, %q, or %q",
+			c.MSSAlignment, MSSAlignmentPreserveIP, MSSAlignmentUnifiedMTU, MSSAlignmentOff)
+	}
+	if c.BulkExpansionTarget <= 0 {
+		c.BulkExpansionTarget = 1.12
 	}
 
 	if c.Profile == TFCProfileStealthBucket {
@@ -246,39 +314,66 @@ func (c *TFCConfig) NormalizeAndValidate() error {
 //
 //	PayloadBytes + ControlBytes + HeaderBytes + ChaffBytes == sum(emitted block lengths)
 type TFCStats struct {
-	PayloadBytes      atomic.Uint64
-	ChaffBytes        atomic.Uint64
-	ControlBytes      atomic.Uint64
-	HeaderBytes       atomic.Uint64
-	BlocksEmitted     atomic.Uint64
-	ChaffBlocks       atomic.Uint64
-	AggregatedItems   atomic.Uint64
-	FragmentedPackets atomic.Uint64
+	PayloadBytes            atomic.Uint64
+	ChaffBytes              atomic.Uint64
+	ControlBytes            atomic.Uint64
+	HeaderBytes             atomic.Uint64
+	BlocksEmitted           atomic.Uint64
+	ChaffBlocks             atomic.Uint64
+	AggregatedItems         atomic.Uint64
+	FragmentedPackets       atomic.Uint64
+	PaddingBytes            atomic.Uint64
+	GapChaffBytes           atomic.Uint64
+	GapChaffBlocks          atomic.Uint64
+	GapSuppressedCongestion atomic.Uint64
+	GapSuppressedLoss       atomic.Uint64
+	GapSuppressedBudget     atomic.Uint64
+	AlignedBlocks           atomic.Uint64
+	OversizePreservedBlocks atomic.Uint64
+	FragmentedIPPackets     atomic.Uint64
 }
 
 // TFCStatsSnapshot is a point-in-time value copy of TFCStats.
 type TFCStatsSnapshot struct {
-	PayloadBytes      uint64 `json:"payload_bytes"`
-	ChaffBytes        uint64 `json:"chaff_bytes"`
-	ControlBytes      uint64 `json:"control_bytes"`
-	HeaderBytes       uint64 `json:"header_bytes"`
-	BlocksEmitted     uint64 `json:"blocks_emitted"`
-	ChaffBlocks       uint64 `json:"chaff_blocks"`
-	AggregatedItems   uint64 `json:"aggregated_items"`
-	FragmentedPackets uint64 `json:"fragmented_packets"`
+	PayloadBytes            uint64 `json:"payload_bytes"`
+	ChaffBytes              uint64 `json:"chaff_bytes"`
+	ControlBytes            uint64 `json:"control_bytes"`
+	HeaderBytes             uint64 `json:"header_bytes"`
+	BlocksEmitted           uint64 `json:"blocks_emitted"`
+	ChaffBlocks             uint64 `json:"chaff_blocks"`
+	AggregatedItems         uint64 `json:"aggregated_items"`
+	FragmentedPackets       uint64 `json:"fragmented_packets"`
+	PaddingBytes            uint64 `json:"padding_bytes"`
+	GapChaffBytes           uint64 `json:"gap_chaff_bytes"`
+	GapChaffBlocks          uint64 `json:"gap_chaff_blocks"`
+	GapSuppressedCongestion uint64 `json:"gap_suppressed_congestion"`
+	GapSuppressedLoss       uint64 `json:"gap_suppressed_loss"`
+	GapSuppressedBudget     uint64 `json:"gap_suppressed_budget"`
+	AlignedBlocks           uint64 `json:"aligned_blocks"`
+	OversizePreservedBlocks uint64 `json:"oversize_preserved_blocks"`
+	FragmentedIPPackets     uint64 `json:"fragmented_ip_packets"`
 }
 
 // Snapshot returns an atomic snapshot of TFCStats.
 func (s *TFCStats) Snapshot() TFCStatsSnapshot {
 	return TFCStatsSnapshot{
-		PayloadBytes:      s.PayloadBytes.Load(),
-		ChaffBytes:        s.ChaffBytes.Load(),
-		ControlBytes:      s.ControlBytes.Load(),
-		HeaderBytes:       s.HeaderBytes.Load(),
-		BlocksEmitted:     s.BlocksEmitted.Load(),
-		ChaffBlocks:       s.ChaffBlocks.Load(),
-		AggregatedItems:   s.AggregatedItems.Load(),
-		FragmentedPackets: s.FragmentedPackets.Load(),
+		PayloadBytes:            s.PayloadBytes.Load(),
+		ChaffBytes:              s.ChaffBytes.Load(),
+		ControlBytes:            s.ControlBytes.Load(),
+		HeaderBytes:             s.HeaderBytes.Load(),
+		BlocksEmitted:           s.BlocksEmitted.Load(),
+		ChaffBlocks:             s.ChaffBlocks.Load(),
+		AggregatedItems:         s.AggregatedItems.Load(),
+		FragmentedPackets:       s.FragmentedPackets.Load(),
+		PaddingBytes:            s.PaddingBytes.Load(),
+		GapChaffBytes:           s.GapChaffBytes.Load(),
+		GapChaffBlocks:          s.GapChaffBlocks.Load(),
+		GapSuppressedCongestion: s.GapSuppressedCongestion.Load(),
+		GapSuppressedLoss:       s.GapSuppressedLoss.Load(),
+		GapSuppressedBudget:     s.GapSuppressedBudget.Load(),
+		AlignedBlocks:           s.AlignedBlocks.Load(),
+		OversizePreservedBlocks: s.OversizePreservedBlocks.Load(),
+		FragmentedIPPackets:     s.FragmentedIPPackets.Load(),
 	}
 }
 
@@ -320,11 +415,16 @@ type RawSubEntry struct {
 // TFCPacker packs logical IP/Dual/Control items into AGGFRAG outer blocks
 // according to the configured TFC profile and maintains exact TFCStats.
 type TFCPacker struct {
-	cfg   TFCConfig
-	stats *TFCStats
+	cfg         TFCConfig
+	stats       *TFCStats
+	origPackCap int
 
-	mu      sync.Mutex
-	chaffPR *chacha20.Cipher
+	mu         sync.Mutex
+	chaffPR    *chacha20.Cipher
+	alignedCap int
+	legacyCap  int
+	buckets    []int
+	dynamicSet bool
 }
 
 // NewTFCPacker validates cfg and creates a TFCPacker. If stats is nil, a fresh
@@ -345,11 +445,139 @@ func NewTFCPacker(cfg TFCConfig, stats *TFCStats) (*TFCPacker, error) {
 	if err != nil {
 		return nil, err
 	}
+	origCap := cfg.packCap()
+	var buckets []int
+	if len(cfg.Buckets) > 0 {
+		buckets = append([]int(nil), cfg.Buckets...)
+	}
 	return &TFCPacker{
-		cfg:     cfg,
-		stats:   stats,
-		chaffPR: prng,
+		cfg:         cfg,
+		stats:       stats,
+		origPackCap: origCap,
+		chaffPR:     prng,
+		alignedCap:  origCap,
+		legacyCap:   origCap,
+		buckets:     buckets,
 	}, nil
+}
+
+func normalizeDynamicBudget(alignedCap, legacyCap int, buckets []int) (BlockCapOverride, error) {
+	if alignedCap < 64 || alignedCap > MaxSingleChunkPayload {
+		return BlockCapOverride{}, fmt.Errorf("dynamic aligned_cap %d out of range [64..%d]", alignedCap, MaxSingleChunkPayload)
+	}
+	if legacyCap == 0 {
+		legacyCap = alignedCap
+	}
+	if legacyCap < alignedCap || legacyCap > MaxSingleChunkPayload {
+		return BlockCapOverride{}, fmt.Errorf("dynamic legacy_cap %d invalid for aligned_cap %d", legacyCap, alignedCap)
+	}
+	var normBuckets []int
+	if len(buckets) == 0 {
+		for _, b := range []int{256, 512, 1024} {
+			if b < alignedCap {
+				normBuckets = append(normBuckets, b)
+			}
+		}
+		normBuckets = append(normBuckets, alignedCap)
+		if legacyCap > alignedCap {
+			normBuckets = append(normBuckets, legacyCap)
+		}
+	} else {
+		normBuckets = make([]int, len(buckets))
+		copy(normBuckets, buckets)
+		hasAligned := false
+		for i, b := range normBuckets {
+			if b < 32 {
+				return BlockCapOverride{}, fmt.Errorf("dynamic bucket[%d]=%d too small (min 32)", i, b)
+			}
+			if b > legacyCap {
+				return BlockCapOverride{}, fmt.Errorf("dynamic bucket[%d]=%d exceeds legacy_cap=%d", i, b, legacyCap)
+			}
+			if i > 0 && b <= normBuckets[i-1] {
+				return BlockCapOverride{}, fmt.Errorf("dynamic buckets must be strictly sorted ascending: bucket[%d]=%d <= bucket[%d]=%d",
+					i, b, i-1, normBuckets[i-1])
+			}
+			if b == alignedCap {
+				hasAligned = true
+			}
+		}
+		if !hasAligned {
+			return BlockCapOverride{}, fmt.Errorf("dynamic buckets %v must include aligned_cap %d", normBuckets, alignedCap)
+		}
+		if legacyCap > alignedCap && normBuckets[len(normBuckets)-1] != legacyCap {
+			return BlockCapOverride{}, fmt.Errorf("dynamic buckets %v must end with legacy_cap %d", normBuckets, legacyCap)
+		}
+	}
+	return BlockCapOverride{
+		AlignedCap: alignedCap,
+		LegacyCap:  legacyCap,
+		Buckets:    normBuckets,
+	}, nil
+}
+
+// SetDynamicBudget updates the packer's active dual-cap MSS quantization budget.
+// Concurrent PackBatch calls snapshot the budget at batch start, so changes take
+// effect cleanly between batches without splitting any open fragment chain.
+func (p *TFCPacker) SetDynamicBudget(alignedCap, legacyCap int, buckets []int) error {
+	b, err := normalizeDynamicBudget(alignedCap, legacyCap, buckets)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.alignedCap = b.AlignedCap
+	p.legacyCap = b.LegacyCap
+	p.buckets = b.Buckets
+	p.dynamicSet = true
+	p.mu.Unlock()
+	return nil
+}
+
+// DynamicBudget returns a copy of the packer's currently active block budget.
+func (p *TFCPacker) DynamicBudget() BlockCapOverride {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return BlockCapOverride{
+		AlignedCap: p.alignedCap,
+		LegacyCap:  p.legacyCap,
+		Buckets:    append([]int(nil), p.buckets...),
+	}
+}
+
+// CanDualSend reports whether a raw IP packet of length pktLen fits intact as
+// SubDualIP under the packer's active block cap.
+func (p *TFCPacker) CanDualSend(pktLen int) bool {
+	p.mu.Lock()
+	capVal := p.legacyCap
+	p.mu.Unlock()
+	return canDualSend(p.cfg.Profile, capVal, pktLen)
+}
+
+func (p *TFCPacker) alignedPackCap() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.alignedCap
+}
+
+func (p *TFCPacker) budgetSnapshot() (alignedCap, legacyCap int, buckets []int, dynamicSet bool) {
+	p.mu.Lock()
+	alignedCap = p.alignedCap
+	legacyCap = p.legacyCap
+	buckets = p.buckets
+	dynamicSet = p.dynamicSet
+	p.mu.Unlock()
+	return alignedCap, legacyCap, buckets, dynamicSet
+}
+
+func selectBucketFrom(buckets []int, usedBytes int, fallback int) int {
+	for _, b := range buckets {
+		if usedBytes <= b {
+			return b
+		}
+	}
+	if len(buckets) > 0 {
+		return buckets[len(buckets)-1]
+	}
+	return fallback
 }
 
 // Config returns the normalized TFCConfig.
@@ -363,32 +591,37 @@ func (p *TFCPacker) Stats() *TFCStats {
 }
 
 // SelectBucket returns the smallest configured bucket >= usedBytes for
-// stealth-bucket mode, or FixedBlockSize for tfc-cbr mode.
+// stealth-bucket mode, or active FixedBlockSize for tfc-cbr mode.
 func (p *TFCPacker) SelectBucket(usedBytes int) int {
-	if p.cfg.Profile == TFCProfileCBR {
-		return p.cfg.FixedBlockSize
-	}
 	if p.cfg.Profile == TFCProfilePerf {
 		return usedBytes
 	}
-	for _, b := range p.cfg.Buckets {
-		if usedBytes <= b {
-			return b
-		}
+	alignedCap, legacyCap, buckets, _ := p.budgetSnapshot()
+	if p.cfg.Profile == TFCProfileCBR {
+		return alignedCap
 	}
-	return p.cfg.Buckets[len(p.cfg.Buckets)-1]
+	return selectBucketFrom(buckets, usedBytes, legacyCap)
 }
 
 // RandomBucketSize picks a uniform crypto-random bucket size for WTF-PAD gap chaff.
+// Under dual-cap budgets, gap chaff stays strictly within buckets <= alignedCap.
 func (p *TFCPacker) RandomBucketSize() int {
+	alignedCap, _, buckets, _ := p.budgetSnapshot()
 	if p.cfg.Profile == TFCProfileCBR {
-		return p.cfg.FixedBlockSize
+		return alignedCap
 	}
-	if len(p.cfg.Buckets) == 0 {
-		return p.cfg.MaxBlock
+	if len(buckets) == 0 {
+		return alignedCap
 	}
-	idx := cryptoRandInt64(0, int64(len(p.cfg.Buckets)-1))
-	return p.cfg.Buckets[idx]
+	limit := 0
+	for limit < len(buckets) && buckets[limit] <= alignedCap {
+		limit++
+	}
+	if limit == 0 {
+		limit = len(buckets)
+	}
+	idx := cryptoRandInt64(0, int64(limit-1))
+	return buckets[idx]
 }
 
 // fillChaffLocked writes SubChaffEnd (0x00) at dst[0] and fills dst[1:] with
@@ -413,12 +646,30 @@ func (p *TFCPacker) MakeChaffBlock(size int) []byte {
 	}
 	blk := make([]byte, size)
 	p.mu.Lock()
+	alignedCap := p.alignedCap
 	p.fillChaffLocked(blk)
 	p.mu.Unlock()
 
 	p.stats.ChaffBytes.Add(uint64(size))
 	p.stats.BlocksEmitted.Add(1)
 	p.stats.ChaffBlocks.Add(1)
+	if size <= alignedCap {
+		p.stats.AlignedBlocks.Add(1)
+	} else {
+		p.stats.OversizePreservedBlocks.Add(1)
+	}
+	return blk
+}
+
+// MakeGapChaffBlock constructs a stealth-bucket WTF-PAD gap chaff block and
+// records both overall Chaff* and GapChaff* counters.
+func (p *TFCPacker) MakeGapChaffBlock(size int) []byte {
+	blk := p.MakeChaffBlock(size)
+	if len(blk) == 0 {
+		return nil
+	}
+	p.stats.GapChaffBytes.Add(uint64(len(blk)))
+	p.stats.GapChaffBlocks.Add(1)
 	return blk
 }
 
@@ -506,26 +757,55 @@ func canDualSend(profile string, packCap, pktLen int) bool {
 }
 
 func (p *TFCPacker) packQuantized(items []TFCItem) ([][]byte, error) {
-	packCap := p.cfg.packCap()
+	alignedCap, legacyCap, buckets, dynamicSet := p.budgetSnapshot()
+	origCap := p.origPackCap
+	bufCap := legacyCap
+	if origCap > bufCap {
+		bufCap = origCap
+	}
+
 	var blocks [][]byte
-	work := make([]byte, packCap)
+	work := make([]byte, bufCap)
 	pos := 0
 	itemsInBuf := 0
 
-	flush := func() {
+	selectTarget := func(usedBytes int, useOrigBuckets bool) int {
+		if p.cfg.Profile == TFCProfileCBR {
+			if useOrigBuckets && usedBytes > alignedCap {
+				return origCap
+			}
+			if usedBytes > alignedCap && usedBytes <= legacyCap {
+				return legacyCap
+			}
+			return alignedCap
+		}
+		if useOrigBuckets {
+			return selectBucketFrom(p.cfg.Buckets, usedBytes, origCap)
+		}
+		return selectBucketFrom(buckets, usedBytes, legacyCap)
+	}
+
+	flushWith := func(useOrigBuckets bool) {
 		if pos == 0 {
 			return
 		}
-		target := p.SelectBucket(pos)
+		target := selectTarget(pos, useOrigBuckets)
 		blk := make([]byte, target)
 		copy(blk[:pos], work[:pos])
 		if pos < target {
+			pad := uint64(target - pos)
 			p.mu.Lock()
 			p.fillChaffLocked(blk[pos:target])
 			p.mu.Unlock()
-			p.stats.ChaffBytes.Add(uint64(target - pos))
+			p.stats.ChaffBytes.Add(pad)
+			p.stats.PaddingBytes.Add(pad)
 		}
 		p.stats.BlocksEmitted.Add(1)
+		if target <= alignedCap {
+			p.stats.AlignedBlocks.Add(1)
+		} else {
+			p.stats.OversizePreservedBlocks.Add(1)
+		}
 		if itemsInBuf > 1 {
 			p.stats.AggregatedItems.Add(uint64(itemsInBuf))
 		}
@@ -534,17 +814,22 @@ func (p *TFCPacker) packQuantized(items []TFCItem) ([][]byte, error) {
 		itemsInBuf = 0
 	}
 
+	flush := func() {
+		flushWith(false)
+	}
+
 	packFragmentedIP := func(data []byte) {
+		fragCap := alignedCap
 		// If remaining space in current block is too tiny for a meaningful first
 		// fragment, flush first so SubIPFragStart begins on a fresh block.
-		if pos > 0 && packCap-pos < SubEntryHeaderLen+minFragSplitBytes {
+		if pos > 0 && fragCap-pos < SubEntryHeaderLen+minFragSplitBytes {
 			flush()
 		}
 		// Defensive guard: if data fits intact in the remaining space of the current
 		// block (e.g. an oversized SubDualIP of length packCap-4 or packCap-3 after
 		// dropping the 2B dedupID), emit SubIPComplete instead of an unterminated
 		// SubIPFragStart.
-		if SubEntryHeaderLen+len(data) <= packCap-pos {
+		if SubEntryHeaderLen+len(data) <= fragCap-pos {
 			need := SubEntryHeaderLen + len(data)
 			work[pos] = SubIPComplete
 			binary.BigEndian.PutUint16(work[pos+1:pos+3], uint16(len(data)))
@@ -553,17 +838,18 @@ func (p *TFCPacker) packQuantized(items []TFCItem) ([][]byte, error) {
 			itemsInBuf++
 			p.stats.PayloadBytes.Add(uint64(len(data)))
 			p.stats.HeaderBytes.Add(SubEntryHeaderLen)
-			if pos == packCap {
+			if pos == fragCap {
 				flush()
 			}
 			return
 		}
 		p.stats.FragmentedPackets.Add(1)
+		p.stats.FragmentedIPPackets.Add(1)
 		for off := 0; off < len(data); {
-			avail := packCap - pos - SubEntryHeaderLen
+			avail := fragCap - pos - SubEntryHeaderLen
 			if avail <= 0 {
 				flush()
-				avail = packCap - SubEntryHeaderLen
+				avail = fragCap - SubEntryHeaderLen
 			}
 			rem := len(data) - off
 			chunk := rem
@@ -591,10 +877,21 @@ func (p *TFCPacker) packQuantized(items []TFCItem) ([][]byte, error) {
 			off += chunk
 			// A continuation must be drainable on its original socket without
 			// carrying any new packet, even when the last fragment is tiny.
-			if subType == SubIPFragEnd || off < len(data) || pos == packCap {
+			if subType == SubIPFragEnd || off < len(data) || pos == fragCap {
 				flush()
 			}
 		}
+	}
+
+	writeSubDual := func(item TFCItem, need int) {
+		work[pos] = SubDualIP
+		binary.BigEndian.PutUint16(work[pos+1:pos+3], uint16(2+len(item.Data)))
+		binary.BigEndian.PutUint16(work[pos+3:pos+5], item.DedupID)
+		copy(work[pos+5:pos+need], item.Data)
+		pos += need
+		itemsInBuf++
+		p.stats.PayloadBytes.Add(uint64(len(item.Data)))
+		p.stats.HeaderBytes.Add(SubEntryHeaderLen + 2)
 	}
 
 	for i, item := range items {
@@ -611,10 +908,26 @@ func (p *TFCPacker) packQuantized(items []TFCItem) ([][]byte, error) {
 		switch item.SubType {
 		case SubControl:
 			need := SubEntryHeaderLen + len(item.Data)
-			if need > packCap {
-				return nil, fmt.Errorf("control payload length %d exceeds block capacity %d", len(item.Data), packCap-SubEntryHeaderLen)
+			if need > legacyCap {
+				return nil, fmt.Errorf("control payload length %d exceeds block capacity %d", len(item.Data), legacyCap-SubEntryHeaderLen)
 			}
-			if pos > 0 && pos+need > packCap {
+			if need > alignedCap {
+				// Preserve oversize control entry intact in legacyCap without spilling
+				// already-accumulated aligned entries into an unaligned bucket.
+				if pos > 0 {
+					flush()
+				}
+				work[pos] = SubControl
+				binary.BigEndian.PutUint16(work[pos+1:pos+3], uint16(len(item.Data)))
+				copy(work[pos+3:pos+need], item.Data)
+				pos += need
+				itemsInBuf++
+				p.stats.ControlBytes.Add(uint64(len(item.Data)))
+				p.stats.HeaderBytes.Add(SubEntryHeaderLen)
+				flush()
+				continue
+			}
+			if pos > 0 && pos+need > alignedCap {
 				flush()
 			}
 			work[pos] = SubControl
@@ -624,68 +937,119 @@ func (p *TFCPacker) packQuantized(items []TFCItem) ([][]byte, error) {
 			itemsInBuf++
 			p.stats.ControlBytes.Add(uint64(len(item.Data)))
 			p.stats.HeaderBytes.Add(SubEntryHeaderLen)
-			if pos == packCap {
+			if pos == alignedCap {
 				flush()
 			}
 
 		case SubDualIP:
 			need := SubEntryHeaderLen + 2 + len(item.Data)
-			if need > packCap {
-				// Preserve strict block-size invariant if an oversized IP is marked dual.
-				// If it fits intact as SubIPComplete without the 2B dedupID (lengths
-				// packCap-4 or packCap-3), pack it intact (respecting stealth-bucket
-				// flush-before-write) rather than fragmenting.
-				ipNeed := SubEntryHeaderLen + len(item.Data)
-				if ipNeed <= packCap {
-					if pos+ipNeed <= packCap {
-						work[pos] = SubIPComplete
-						binary.BigEndian.PutUint16(work[pos+1:pos+3], uint16(len(item.Data)))
-						copy(work[pos+3:pos+ipNeed], item.Data)
-						pos += ipNeed
-						itemsInBuf++
-						p.stats.PayloadBytes.Add(uint64(len(item.Data)))
-						p.stats.HeaderBytes.Add(SubEntryHeaderLen)
-						if pos == packCap {
-							flush()
-						}
-						continue
-					}
-					if p.cfg.Profile == TFCProfileStealthBucket || packCap-pos < SubEntryHeaderLen+minFragSplitBytes {
-						flush()
-						work[pos] = SubIPComplete
-						binary.BigEndian.PutUint16(work[pos+1:pos+3], uint16(len(item.Data)))
-						copy(work[pos+3:pos+ipNeed], item.Data)
-						pos += ipNeed
-						itemsInBuf++
-						p.stats.PayloadBytes.Add(uint64(len(item.Data)))
-						p.stats.HeaderBytes.Add(SubEntryHeaderLen)
-						if pos == packCap {
-							flush()
-						}
-						continue
-					}
+			if need <= alignedCap {
+				if pos > 0 && pos+need > alignedCap {
+					flush()
 				}
-				packFragmentedIP(item.Data)
+				writeSubDual(item, need)
+				if pos == alignedCap {
+					flush()
+				}
 				continue
 			}
-			if pos > 0 && pos+need > packCap {
+			if need <= legacyCap {
+				// Dual-cap preserve: keep SubDualIP intact (with DedupID!) inside
+				// legacyCap rather than degrading or fragmenting.
+				if pos > 0 {
+					flush()
+				}
+				writeSubDual(item, need)
 				flush()
+				continue
 			}
-			work[pos] = SubDualIP
-			binary.BigEndian.PutUint16(work[pos+1:pos+3], uint16(2+len(item.Data)))
-			binary.BigEndian.PutUint16(work[pos+3:pos+5], item.DedupID)
-			copy(work[pos+5:pos+need], item.Data)
-			pos += need
-			itemsInBuf++
-			p.stats.PayloadBytes.Add(uint64(len(item.Data)))
-			p.stats.HeaderBytes.Add(SubEntryHeaderLen + 2)
-			if pos == packCap {
-				flush()
+			if dynamicSet {
+				// Never silently degrade an already-queued SubDualIP into an un-deduped
+				// SubIPComplete when a dynamic cap shrinks below origPackCap.
+				if need <= origCap {
+					if pos > 0 {
+						flush()
+					}
+					writeSubDual(item, need)
+					flushWith(true)
+					continue
+				}
+				return nil, fmt.Errorf("SubDualIP wire length %d exceeds dynamic cap %d (orig %d)", need, legacyCap, origCap)
 			}
+
+			// Legacy static-budget fallback (preserves v1.1 boundary behavior when no
+			// dynamic budget shrink is active).
+			ipNeed := SubEntryHeaderLen + len(item.Data)
+			if ipNeed <= alignedCap {
+				if pos+ipNeed <= alignedCap {
+					work[pos] = SubIPComplete
+					binary.BigEndian.PutUint16(work[pos+1:pos+3], uint16(len(item.Data)))
+					copy(work[pos+3:pos+ipNeed], item.Data)
+					pos += ipNeed
+					itemsInBuf++
+					p.stats.PayloadBytes.Add(uint64(len(item.Data)))
+					p.stats.HeaderBytes.Add(SubEntryHeaderLen)
+					if pos == alignedCap {
+						flush()
+					}
+					continue
+				}
+				if p.cfg.Profile == TFCProfileStealthBucket || alignedCap-pos < SubEntryHeaderLen+minFragSplitBytes {
+					flush()
+					work[pos] = SubIPComplete
+					binary.BigEndian.PutUint16(work[pos+1:pos+3], uint16(len(item.Data)))
+					copy(work[pos+3:pos+ipNeed], item.Data)
+					pos += ipNeed
+					itemsInBuf++
+					p.stats.PayloadBytes.Add(uint64(len(item.Data)))
+					p.stats.HeaderBytes.Add(SubEntryHeaderLen)
+					if pos == alignedCap {
+						flush()
+					}
+					continue
+				}
+			}
+			packFragmentedIP(item.Data)
 
 		case SubIPComplete:
 			need := SubEntryHeaderLen + len(item.Data)
-			if pos+need <= packCap {
+			if need <= alignedCap {
+				if pos+need <= alignedCap {
+					work[pos] = SubIPComplete
+					binary.BigEndian.PutUint16(work[pos+1:pos+3], uint16(len(item.Data)))
+					copy(work[pos+3:pos+need], item.Data)
+					pos += need
+					itemsInBuf++
+					p.stats.PayloadBytes.Add(uint64(len(item.Data)))
+					p.stats.HeaderBytes.Add(SubEntryHeaderLen)
+					if pos == alignedCap {
+						flush()
+					}
+				} else if p.cfg.Profile == TFCProfileStealthBucket || alignedCap-pos < SubEntryHeaderLen+minFragSplitBytes {
+					// In stealth-bucket mode (or when very little tail space remains in CBR),
+					// flush the current aligned block and emit the packet intact in a fresh
+					// aligned block to avoid unnecessary fragmentation.
+					flush()
+					work[pos] = SubIPComplete
+					binary.BigEndian.PutUint16(work[pos+1:pos+3], uint16(len(item.Data)))
+					copy(work[pos+3:pos+need], item.Data)
+					pos += need
+					itemsInBuf++
+					p.stats.PayloadBytes.Add(uint64(len(item.Data)))
+					p.stats.HeaderBytes.Add(SubEntryHeaderLen)
+					if pos == alignedCap {
+						flush()
+					}
+				} else {
+					packFragmentedIP(item.Data)
+				}
+			} else if need <= legacyCap {
+				// Dual-cap mode: items with alignedCap < wireLen <= legacyCap (e.g.
+				// 1380B full IP under 1344/1424) emit intact into legacyCap with ZERO
+				// AGGFRAG tail fragments!
+				if pos > 0 {
+					flush()
+				}
 				work[pos] = SubIPComplete
 				binary.BigEndian.PutUint16(work[pos+1:pos+3], uint16(len(item.Data)))
 				copy(work[pos+3:pos+need], item.Data)
@@ -693,26 +1057,9 @@ func (p *TFCPacker) packQuantized(items []TFCItem) ([][]byte, error) {
 				itemsInBuf++
 				p.stats.PayloadBytes.Add(uint64(len(item.Data)))
 				p.stats.HeaderBytes.Add(SubEntryHeaderLen)
-				if pos == packCap {
-					flush()
-				}
-			} else if need <= packCap && (p.cfg.Profile == TFCProfileStealthBucket || packCap-pos < SubEntryHeaderLen+minFragSplitBytes) {
-				// In stealth-bucket mode (or when very little tail space remains in CBR),
-				// flush the current block and emit the packet intact in a fresh block to
-				// prevent unnecessary MTU-1380B fragmentation across blocks.
 				flush()
-				work[pos] = SubIPComplete
-				binary.BigEndian.PutUint16(work[pos+1:pos+3], uint16(len(item.Data)))
-				copy(work[pos+3:pos+need], item.Data)
-				pos += need
-				itemsInBuf++
-				p.stats.PayloadBytes.Add(uint64(len(item.Data)))
-				p.stats.HeaderBytes.Add(SubEntryHeaderLen)
-				if pos == packCap {
-					flush()
-				}
 			} else {
-				// True AGGFRAG cross-block fragmentation.
+				// True AGGFRAG cross-block fragmentation (each fragment <= alignedCap).
 				packFragmentedIP(item.Data)
 			}
 
@@ -935,30 +1282,148 @@ func (item queuedItem) release() {
 	}
 }
 
+func (s *TFCShaper) notifyBulkDrain() {
+	if s.bulkDrainCh == nil {
+		return
+	}
+	select {
+	case s.bulkDrainCh <- struct{}{}:
+	default:
+	}
+}
+
 func (s *TFCShaper) discardQueued() {
+	for {
+		select {
+		case item := <-s.ackInCh:
+			item.release()
+		default:
+			goto drainBulk
+		}
+	}
+drainBulk:
 	for {
 		select {
 		case item := <-s.inCh:
 			item.release()
+			s.notifyBulkDrain()
 		default:
 			return
 		}
 	}
 }
 
+type chaffSuppressReason uint8
+
+const (
+	chaffSuppressNone chaffSuppressReason = iota
+	chaffSuppressCongestion
+	chaffSuppressLoss
+	chaffSuppressBudget
+)
+
+type adaptiveChaffController struct {
+	state              ChaffState
+	lastSuppressReason chaffSuppressReason
+	lowPressureSince   time.Time
+	recoveryWindow     time.Duration
+}
+
+func newAdaptiveChaffController(recoveryWindow time.Duration) adaptiveChaffController {
+	if recoveryWindow <= 0 {
+		recoveryWindow = DefaultChaffRecoveryTime
+	}
+	return adaptiveChaffController{
+		state:          ChaffNormal,
+		recoveryWindow: recoveryWindow,
+	}
+}
+
+func evaluatePressureTarget(p ShaperPressure) (ChaffState, chaffSuppressReason) {
+	if p.RetransRatio >= 0.015 {
+		return ChaffSuppressed, chaffSuppressLoss
+	}
+	if p.Stalled || p.PathSoftDegraded || p.PathSwitching || p.Draining ||
+		p.OldestQueueWait >= 25*time.Millisecond || p.KernelQueueDelay >= 25*time.Millisecond {
+		return ChaffSuppressed, chaffSuppressCongestion
+	}
+	if p.ExpansionRatio > 1.25 {
+		return ChaffSuppressed, chaffSuppressBudget
+	}
+	if p.RetransRatio >= 0.005 ||
+		p.OldestQueueWait >= 10*time.Millisecond ||
+		p.KernelQueueDelay >= 10*time.Millisecond ||
+		p.ExpansionRatio > 1.15 ||
+		p.PathSuspect {
+		return ChaffReduced, chaffSuppressNone
+	}
+	return ChaffNormal, chaffSuppressNone
+}
+
+func (c *adaptiveChaffController) update(p ShaperPressure, now time.Time) (ChaffState, chaffSuppressReason) {
+	target, reason := evaluatePressureTarget(p)
+	if target > c.state {
+		c.state = target
+		if target == ChaffSuppressed {
+			c.lastSuppressReason = reason
+		}
+		c.lowPressureSince = time.Time{}
+		return c.state, c.lastSuppressReason
+	}
+	if target == c.state {
+		if target == ChaffSuppressed {
+			c.lastSuppressReason = reason
+		}
+		c.lowPressureSince = time.Time{}
+		return c.state, c.lastSuppressReason
+	}
+	// Pressure dropped below current level: step down one level at a time only
+	// after sustained low pressure for recoveryWindow (default 5s).
+	if c.lowPressureSince.IsZero() {
+		c.lowPressureSince = now
+		return c.state, c.lastSuppressReason
+	}
+	if now.Sub(c.lowPressureSince) >= c.recoveryWindow {
+		c.state--
+		if c.state != ChaffSuppressed {
+			c.lastSuppressReason = chaffSuppressNone
+		}
+		if target < c.state {
+			c.lowPressureSince = now
+		} else {
+			c.lowPressureSince = time.Time{}
+		}
+	}
+	return c.state, c.lastSuppressReason
+}
+
 // TFCShaper runs an asynchronous per-lane TFC shaping loop supporting all 3
 // profiles ("perf", "stealth-bucket", "tfc-cbr"), active-burst WTF-PAD adaptive
-// gap chaff (suppressed when Dormant), and slow-stepping piecewise-constant CBR.
+// gap chaff (suppressed when Dormant or under pressure), priority ACK bypass,
+// dynamic dual-cap MSS quantization, and slow-stepping piecewise-constant CBR.
 type TFCShaper struct {
-	cfg    TFCConfig
-	packer *TFCPacker
-	emit   func(shapedBlock) error
-	inCh   chan queuedItem
+	cfg     TFCConfig
+	packer  *TFCPacker
+	emit    func(shapedBlock) error
+	inCh        chan queuedItem
+	ackInCh     chan queuedItem
+	bulkDrainCh chan struct{}
 
 	dormant             atomic.Bool
 	currentCBRRate      atomic.Int64
 	cbrStepCount        atomic.Uint64
 	enqueuedDemandBytes atomic.Uint64
+
+	pressureMu   sync.RWMutex
+	pressureFn   func() ShaperPressure
+	chaffCtrlMu  sync.Mutex
+	chaffCtrl    adaptiveChaffController
+	chaffState   atomic.Uint32
+	nowFn        func() time.Time // Overridable in tests for deterministic recovery timing
+
+	budgetMu      sync.Mutex
+	batchActive   bool
+	pendingBudget *BlockCapOverride
 }
 
 // NewTFCShaper constructs a validated TFCShaper that delivers shaped blocks to emit.
@@ -978,15 +1443,128 @@ func newShaper(cfg TFCConfig, emit func(shapedBlock) error) (*TFCShaper, error) 
 		return nil, err
 	}
 	s := &TFCShaper{
-		cfg:    cfg,
-		packer: packer,
-		emit:   emit,
-		inCh:   make(chan queuedItem, cfg.QueueCap),
+		cfg:         cfg,
+		packer:      packer,
+		emit:        emit,
+		inCh:        make(chan queuedItem, cfg.QueueCap),
+		ackInCh:     make(chan queuedItem, DefaultTFCACKQueueCap),
+		bulkDrainCh: make(chan struct{}, 1),
+		chaffCtrl:   newAdaptiveChaffController(DefaultChaffRecoveryTime),
+		nowFn:       time.Now,
 	}
 	if cfg.Profile == TFCProfileCBR {
 		s.currentCBRRate.Store(int64(cfg.CBRRatesBytesPerSec[cfg.CBRInitialRateIndex]))
 	}
 	return s, nil
+}
+
+// SetPressureFunc installs a callback providing live congestion/loss/budget signals
+// for Adaptive Gap Chaff in stealth-bucket mode. Passing nil resets to ChaffNormal.
+func (s *TFCShaper) SetPressureFunc(fn func() ShaperPressure) {
+	s.pressureMu.Lock()
+	s.pressureFn = fn
+	s.pressureMu.Unlock()
+	if fn == nil {
+		s.chaffCtrlMu.Lock()
+		s.chaffCtrl = newAdaptiveChaffController(s.chaffCtrl.recoveryWindow)
+		s.chaffCtrlMu.Unlock()
+		s.chaffState.Store(uint32(ChaffNormal))
+	}
+}
+
+// ChaffState returns the current Adaptive Gap Chaff state.
+func (s *TFCShaper) ChaffState() ChaffState {
+	return ChaffState(s.chaffState.Load())
+}
+
+// SetDynamicBudget schedules a dual-cap MSS quantization budget update on this
+// shaper. If no batch/fragment chain is currently active, it applies immediately;
+// otherwise it is deferred and applied cleanly between batches once any open
+// fragment chain has finished.
+func (s *TFCShaper) SetDynamicBudget(alignedCap, legacyCap int, buckets []int) error {
+	b, err := normalizeDynamicBudget(alignedCap, legacyCap, buckets)
+	if err != nil {
+		return err
+	}
+	s.budgetMu.Lock()
+	defer s.budgetMu.Unlock()
+	if !s.batchActive {
+		s.pendingBudget = nil
+		return s.packer.SetDynamicBudget(b.AlignedCap, b.LegacyCap, b.Buckets)
+	}
+	cp := b
+	s.pendingBudget = &cp
+	return nil
+}
+
+// DynamicBudget returns the shaper's currently active block budget.
+func (s *TFCShaper) DynamicBudget() BlockCapOverride {
+	return s.packer.DynamicBudget()
+}
+
+// CanDualSend reports whether a raw IP packet of pktLen fits intact as SubDualIP
+// under the shaper's active block cap.
+func (s *TFCShaper) CanDualSend(pktLen int) bool {
+	return s.packer.CanDualSend(pktLen)
+}
+
+func (s *TFCShaper) beginBatchLocked() {
+	s.budgetMu.Lock()
+	if s.pendingBudget != nil {
+		b := s.pendingBudget
+		s.pendingBudget = nil
+		_ = s.packer.SetDynamicBudget(b.AlignedCap, b.LegacyCap, b.Buckets)
+	}
+	s.batchActive = true
+	s.budgetMu.Unlock()
+}
+
+func (s *TFCShaper) endBatchLocked() {
+	s.budgetMu.Lock()
+	s.batchActive = false
+	if s.pendingBudget != nil {
+		b := s.pendingBudget
+		s.pendingBudget = nil
+		_ = s.packer.SetDynamicBudget(b.AlignedCap, b.LegacyCap, b.Buckets)
+	}
+	s.budgetMu.Unlock()
+}
+
+func (s *TFCShaper) applyPendingBudgetIfIdle() {
+	s.budgetMu.Lock()
+	if !s.batchActive && s.pendingBudget != nil {
+		b := s.pendingBudget
+		s.pendingBudget = nil
+		_ = s.packer.SetDynamicBudget(b.AlignedCap, b.LegacyCap, b.Buckets)
+	}
+	s.budgetMu.Unlock()
+}
+
+func (s *TFCShaper) sampleChaffState() (ChaffState, chaffSuppressReason, ShaperPressure) {
+	s.pressureMu.RLock()
+	fn := s.pressureFn
+	s.pressureMu.RUnlock()
+	if fn == nil {
+		return ChaffNormal, chaffSuppressNone, ShaperPressure{}
+	}
+	p := fn()
+	now := s.nowFn()
+	s.chaffCtrlMu.Lock()
+	state, reason := s.chaffCtrl.update(p, now)
+	s.chaffCtrlMu.Unlock()
+	s.chaffState.Store(uint32(state))
+	return state, reason, p
+}
+
+func (s *TFCShaper) recordGapSuppressed(reason chaffSuppressReason) {
+	switch reason {
+	case chaffSuppressLoss:
+		s.packer.stats.GapSuppressedLoss.Add(1)
+	case chaffSuppressBudget:
+		s.packer.stats.GapSuppressedBudget.Add(1)
+	default:
+		s.packer.stats.GapSuppressedCongestion.Add(1)
+	}
 }
 
 // SetDormant toggles dormant mode. When dormant is true, stealth-bucket gap
@@ -1000,7 +1578,7 @@ func (s *TFCShaper) IsDormant() bool {
 	return s.dormant.Load()
 }
 
-// Enqueue attempts a non-blocking enqueue of item into the shaper queue.
+// Enqueue attempts a non-blocking enqueue of item into the shaper bulk queue.
 // Returns false if the bounded queue is full.
 func (s *TFCShaper) Enqueue(item TFCItem) bool {
 	select {
@@ -1012,7 +1590,7 @@ func (s *TFCShaper) Enqueue(item TFCItem) bool {
 	}
 }
 
-// EnqueueBlocking enqueues item or returns ctx.Err() if canceled while waiting.
+// EnqueueBlocking enqueues item into the bulk queue or returns ctx.Err() if canceled.
 func (s *TFCShaper) EnqueueBlocking(ctx context.Context, item TFCItem) error {
 	return s.enqueue(ctx, queuedItem{TFCItem: item})
 }
@@ -1024,6 +1602,68 @@ func (s *TFCShaper) enqueue(ctx context.Context, item queuedItem) error {
 	case s.inCh <- item:
 		s.enqueuedDemandBytes.Add(uint64(itemWireApprox(item.TFCItem)))
 		return nil
+	}
+}
+
+// EnqueueACK enqueues an ACK/SACK item into the dedicated priority ACK channel
+// (cap 32) so ACKs bypass bulk backlog inside TFCShaper.
+func (s *TFCShaper) EnqueueACK(ctx context.Context, item TFCItem) error {
+	return s.enqueueACK(ctx, queuedItem{TFCItem: item})
+}
+
+// TryEnqueueACK attempts a non-blocking enqueue into the priority ACK channel.
+func (s *TFCShaper) TryEnqueueACK(item TFCItem) bool {
+	select {
+	case s.ackInCh <- queuedItem{TFCItem: item}:
+		s.enqueuedDemandBytes.Add(uint64(itemWireApprox(item)))
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *TFCShaper) enqueueACK(ctx context.Context, item queuedItem) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case s.ackInCh <- item:
+		s.enqueuedDemandBytes.Add(uint64(itemWireApprox(item.TFCItem)))
+		return nil
+	}
+}
+
+// popNextNonBlocking dequeues one ready item with ACK priority and a bounded
+// burst cap (up to DefaultTFCMaxACKBurst consecutive ACKs before yielding to inCh).
+func (s *TFCShaper) popNextNonBlocking(ackBurst *int) (item queuedItem, fromACK bool, ok bool) {
+	if *ackBurst >= DefaultTFCMaxACKBurst {
+		select {
+		case item = <-s.inCh:
+			s.notifyBulkDrain()
+			*ackBurst = 0
+			return item, false, true
+		default:
+		}
+		select {
+		case item = <-s.ackInCh:
+			*ackBurst = 1
+			return item, true, true
+		default:
+			return queuedItem{}, false, false
+		}
+	}
+	select {
+	case item = <-s.ackInCh:
+		*ackBurst++
+		return item, true, true
+	default:
+	}
+	select {
+	case item = <-s.inCh:
+		s.notifyBulkDrain()
+		*ackBurst = 0
+		return item, false, true
+	default:
+		return queuedItem{}, false, false
 	}
 }
 
@@ -1131,29 +1771,37 @@ func (s *TFCShaper) pack(batch []queuedItem) ([]shapedBlock, error) {
 }
 
 func (s *TFCShaper) runPerf(ctx context.Context) error {
+	ackBurst := 0
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case item := <-s.inCh:
-			blocks, err := s.pack([]queuedItem{item})
-			if err != nil {
-				return err
+		item, _, ok := s.popNextNonBlocking(&ackBurst)
+		if !ok {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case item = <-s.ackInCh:
+				ackBurst++
+			case item = <-s.inCh:
+				s.notifyBulkDrain()
+				ackBurst = 0
 			}
-			for _, blk := range blocks {
-				if err := s.emit(blk); err != nil {
-					return err
-				}
+		}
+		blocks, err := s.pack([]queuedItem{item})
+		if err != nil {
+			return err
+		}
+		for _, blk := range blocks {
+			if err := s.emit(blk); err != nil {
+				return err
 			}
 		}
 	}
 }
 
 func (s *TFCShaper) runStealthBucket(ctx context.Context) error {
-	packCap := s.cfg.Buckets[len(s.cfg.Buckets)-1]
 	var gapTimer *time.Timer
 	var gapCh <-chan time.Time
 	pendingGap := 0
+	ackBurst := 0
 
 	stopGap := func() {
 		pendingGap = 0
@@ -1192,22 +1840,28 @@ func (s *TFCShaper) runStealthBucket(ctx context.Context) error {
 	// Preserve FIFO across a boundary without sharing the previous
 	// epoch's aggregation timer or block budget.
 	var carry *queuedItem
+	var carryFromACK bool
 	defer func() {
 		if carry != nil {
 			carry.release()
 		}
 	}()
 	for {
+		s.applyPendingBudgetIfIdle()
+
 		var first queuedItem
+		var firstFromACK bool
 		if carry != nil {
-			first, carry = *carry, nil
+			first, firstFromACK, carry, carryFromACK = *carry, carryFromACK, nil, false
+		} else if item, fromACK, ok := s.popNextNonBlocking(&ackBurst); ok {
+			first, firstFromACK = item, fromACK
 		} else {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 
 			case <-gapCh:
-				if len(s.inCh) > 0 {
+				if len(s.inCh) > 0 || len(s.ackInCh) > 0 {
 					// Real traffic is already queued; skip gap chaff and yield immediately.
 					stopGap()
 					continue
@@ -1216,7 +1870,22 @@ func (s *TFCShaper) runStealthBucket(ctx context.Context) error {
 					stopGap()
 					continue
 				}
-				blk := shapedBlock{data: s.packer.MakeChaffBlock(s.packer.RandomBucketSize())}
+				s.applyPendingBudgetIfIdle()
+				chaffState, suppressReason, pressure := s.sampleChaffState()
+				if pressure.Draining || pressure.PathSwitching || pressure.SendQueuePending > 0 {
+					s.recordGapSuppressed(chaffSuppressCongestion)
+					stopGap()
+					continue
+				}
+				if chaffState == ChaffSuppressed {
+					s.recordGapSuppressed(suppressReason)
+					stopGap()
+					continue
+				}
+				if chaffState == ChaffReduced && pendingGap > 1 {
+					pendingGap = 1
+				}
+				blk := shapedBlock{data: s.packer.MakeGapChaffBlock(s.packer.RandomBucketSize())}
 				if err := s.emit(blk); err != nil {
 					return err
 				}
@@ -1226,38 +1895,47 @@ func (s *TFCShaper) runStealthBucket(ctx context.Context) error {
 				} else {
 					gapCh = nil
 				}
-
 				continue
+
+			case first = <-s.ackInCh:
+				firstFromACK = true
+				ackBurst++
 			case first = <-s.inCh:
+				s.notifyBulkDrain()
+				firstFromACK = false
+				ackBurst = 0
 			}
 		}
 		// Real traffic arriving supersedes any pending gap chaff.
 		stopGap()
 
+		s.beginBatchLocked()
+		packCap := s.packer.alignedPackCap()
+
 		batch := []queuedItem{first}
 		approx := itemWireApprox(first.TFCItem)
 		hasControl := first.SubType == SubControl
-		isImmediate := first.Immediate || hasControl
+		isImmediate := first.Immediate || hasControl || firstFromACK
 
 		if isImmediate {
-			// Zero-wait immediate flush for handshake/coherent/express/control traffic:
-			// non-blockingly drain any items ALREADY queued (e.g. 2-seg ClientHello or
-			// multi-packet ServerHello+Cert) up to packCap, then PackBatch & emit now.
+			// Zero-wait immediate flush for handshake/coherent/express/control/ACK traffic:
+			// non-blockingly drain any items ALREADY queued (respecting ACK priority and
+			// bounded burst) up to packCap, then PackBatch & emit now.
 		immediateDrain:
 			for approx < packCap {
-				select {
-				case next := <-s.inCh:
-					if !first.sameBatch(next) {
-						carry = new(next)
-						break immediateDrain
-					}
-					batch = append(batch, next)
-					approx += itemWireApprox(next.TFCItem)
-					if next.SubType == SubControl {
-						hasControl = true
-					}
-				default:
+				next, nextFromACK, ok := s.popNextNonBlocking(&ackBurst)
+				if !ok {
 					break immediateDrain
+				}
+				if !first.sameBatch(next) {
+					carry = new(next)
+					carryFromACK = nextFromACK
+					break immediateDrain
+				}
+				batch = append(batch, next)
+				approx += itemWireApprox(next.TFCItem)
+				if next.SubType == SubControl {
+					hasControl = true
 				}
 			}
 		} else if approx < packCap && s.cfg.AggWindow > 0 {
@@ -1266,18 +1944,48 @@ func (s *TFCShaper) runStealthBucket(ctx context.Context) error {
 			aggTimer.Reset(s.cfg.AggWindow)
 		aggLoop:
 			for approx < packCap {
+				if next, nextFromACK, ok := s.popNextNonBlocking(&ackBurst); ok {
+					if !first.sameBatch(next) {
+						carry = new(next)
+						carryFromACK = nextFromACK
+						break aggLoop
+					}
+					batch = append(batch, next)
+					approx += itemWireApprox(next.TFCItem)
+					if nextFromACK || next.Immediate || next.SubType == SubControl {
+						if next.SubType == SubControl {
+							hasControl = true
+						}
+						break aggLoop
+					}
+					continue
+				}
 				select {
 				case <-ctx.Done():
 					stopAgg()
+					s.endBatchLocked()
 					for _, item := range batch {
 						item.release()
 					}
 					return ctx.Err()
 				case <-aggTimer.C:
 					break aggLoop
-				case next := <-s.inCh:
+				case next := <-s.ackInCh:
+					ackBurst++
 					if !first.sameBatch(next) {
 						carry = new(next)
+						carryFromACK = true
+						break aggLoop
+					}
+					batch = append(batch, next)
+					approx += itemWireApprox(next.TFCItem)
+					break aggLoop
+				case next := <-s.inCh:
+					s.notifyBulkDrain()
+					ackBurst = 0
+					if !first.sameBatch(next) {
+						carry = new(next)
+						carryFromACK = false
 						break aggLoop
 					}
 					batch = append(batch, next)
@@ -1295,20 +2003,40 @@ func (s *TFCShaper) runStealthBucket(ctx context.Context) error {
 
 		blocks, err := s.pack(batch)
 		if err != nil {
+			s.endBatchLocked()
 			return err
 		}
 		for _, blk := range blocks {
 			if err := s.emit(blk); err != nil {
+				s.endBatchLocked()
 				return err
 			}
 		}
+		s.endBatchLocked()
 
-		// Active-burst WTF-PAD adaptive gap chaff: schedule 1-3 random bucket chaff
-		// blocks 15-120ms after a data burst turnaround (strictly disabled when Dormant).
-		if !s.IsDormant() && !s.cfg.DisableGapChaff && !hasControl && carry == nil && len(s.inCh) == 0 {
-			pendingGap = int(cryptoRandInt64(int64(s.cfg.GapChaffMinBlocks), int64(s.cfg.GapChaffMaxBlocks)))
-			if pendingGap > 0 {
-				armGap(cryptoRandDuration(s.cfg.GapChaffMinDelay, s.cfg.GapChaffMaxDelay))
+		// Active-burst WTF-PAD adaptive gap chaff: schedule random bucket chaff blocks
+		// after a data burst turnaround (strictly suppressed when Dormant, queued,
+		// draining, or under high congestion/loss/budget pressure).
+		if !s.IsDormant() && !s.cfg.DisableGapChaff && !hasControl && carry == nil && len(s.inCh) == 0 && len(s.ackInCh) == 0 {
+			chaffState, suppressReason, pressure := s.sampleChaffState()
+			if pressure.Draining || pressure.PathSwitching || pressure.SendQueuePending > 0 {
+				s.recordGapSuppressed(chaffSuppressCongestion)
+				continue
+			}
+			switch chaffState {
+			case ChaffSuppressed:
+				s.recordGapSuppressed(suppressReason)
+			case ChaffReduced:
+				// Under ChaffReduced: halve trigger probability and cap burst to 1 block.
+				if cryptoRandInt64(0, 1) == 1 {
+					pendingGap = 1
+					armGap(cryptoRandDuration(s.cfg.GapChaffMinDelay, s.cfg.GapChaffMaxDelay))
+				}
+			default:
+				pendingGap = int(cryptoRandInt64(int64(s.cfg.GapChaffMinBlocks), int64(s.cfg.GapChaffMaxBlocks)))
+				if pendingGap > 0 {
+					armGap(cryptoRandDuration(s.cfg.GapChaffMinDelay, s.cfg.GapChaffMaxDelay))
+				}
 			}
 		}
 	}
@@ -1319,17 +2047,18 @@ func (s *TFCShaper) runCBR(ctx context.Context) error {
 	rateIdx := s.cfg.CBRInitialRateIndex
 	currentRate := rates[rateIdx]
 	s.currentCBRRate.Store(int64(currentRate))
+	ackBurst := 0
 
-	blockSize := s.cfg.FixedBlockSize
-	calcInterval := func(rateBps int) time.Duration {
-		d := time.Duration(float64(blockSize) / float64(rateBps) * float64(time.Second))
+	blockSize := s.packer.alignedPackCap()
+	calcInterval := func(blkSize, rateBps int) time.Duration {
+		d := time.Duration(float64(blkSize) / float64(rateBps) * float64(time.Second))
 		if d < 200*time.Microsecond {
 			d = 200 * time.Microsecond
 		}
 		return d
 	}
 
-	ticker := time.NewTicker(calcInterval(currentRate))
+	ticker := time.NewTicker(calcInterval(blockSize, currentRate))
 	defer ticker.Stop()
 
 	windowStart := time.Now()
@@ -1338,6 +2067,7 @@ func (s *TFCShaper) runCBR(ctx context.Context) error {
 	var pendingBlocks []shapedBlock
 	var carry *queuedItem
 	defer func() {
+		s.endBatchLocked()
 		if carry != nil {
 			carry.release()
 		}
@@ -1354,6 +2084,14 @@ func (s *TFCShaper) runCBR(ctx context.Context) error {
 			return ctx.Err()
 
 		case now := <-ticker.C:
+			if len(pendingBlocks) == 0 {
+				s.endBatchLocked()
+				if newBlockSize := s.packer.alignedPackCap(); newBlockSize != blockSize {
+					blockSize = newBlockSize
+					ticker.Reset(calcInterval(blockSize, currentRate))
+				}
+			}
+
 			// Slow-stepping piecewise-constant rate evaluation (ONLY every 15-30s by default).
 			if !now.Before(nextStepAt) {
 				elapsedSec := now.Sub(windowStart).Seconds()
@@ -1361,9 +2099,9 @@ func (s *TFCShaper) runCBR(ctx context.Context) error {
 				if elapsedSec > 0 && len(rates) > 1 {
 					observedBps := float64(demandBytes) / elapsedSec
 					newIdx := rateIdx
-					if (observedBps > 0.75*float64(currentRate) || len(s.inCh) >= 4 || len(pendingBlocks) >= 4) && rateIdx+1 < len(rates) {
+					if (observedBps > 0.75*float64(currentRate) || len(s.inCh)+len(s.ackInCh) >= 4 || len(pendingBlocks) >= 4) && rateIdx+1 < len(rates) {
 						newIdx = rateIdx + 1
-					} else if observedBps < 0.25*float64(currentRate) && len(s.inCh) == 0 && carry == nil && len(pendingBlocks) == 0 && rateIdx > 0 {
+					} else if observedBps < 0.25*float64(currentRate) && len(s.inCh) == 0 && len(s.ackInCh) == 0 && carry == nil && len(pendingBlocks) == 0 && rateIdx > 0 {
 						newIdx = rateIdx - 1
 					}
 					if newIdx != rateIdx {
@@ -1371,7 +2109,7 @@ func (s *TFCShaper) runCBR(ctx context.Context) error {
 						currentRate = rates[rateIdx]
 						s.currentCBRRate.Store(int64(currentRate))
 						s.cbrStepCount.Add(1)
-						ticker.Reset(calcInterval(currentRate))
+						ticker.Reset(calcInterval(blockSize, currentRate))
 					}
 				}
 				windowStart = now
@@ -1385,10 +2123,15 @@ func (s *TFCShaper) runCBR(ctx context.Context) error {
 				if err := s.emit(blk); err != nil {
 					return err
 				}
+				if len(pendingBlocks) == 0 {
+					s.endBatchLocked()
+				}
 				continue
 			}
 
 			// Drain queued items non-blockingly up to one FixedBlockSize budget.
+			s.beginBatchLocked()
+			blockSize = s.packer.alignedPackCap()
 			var batch []queuedItem
 			approx := 0
 			if carry != nil {
@@ -1398,17 +2141,16 @@ func (s *TFCShaper) runCBR(ctx context.Context) error {
 			}
 		drainLoop:
 			for approx < blockSize {
-				select {
-				case item := <-s.inCh:
-					if len(batch) > 0 && !batch[0].sameBatch(item) {
-						carry = new(item)
-						break drainLoop
-					}
-					batch = append(batch, item)
-					approx += itemWireApprox(item.TFCItem)
-				default:
+				item, _, ok := s.popNextNonBlocking(&ackBurst)
+				if !ok {
 					break drainLoop
 				}
+				if len(batch) > 0 && !batch[0].sameBatch(item) {
+					carry = new(item)
+					break drainLoop
+				}
+				batch = append(batch, item)
+				approx += itemWireApprox(item.TFCItem)
 			}
 
 			if len(batch) > 0 {
@@ -1422,11 +2164,16 @@ func (s *TFCShaper) runCBR(ctx context.Context) error {
 					}
 					if len(blocks) > 1 {
 						pendingBlocks = append(pendingBlocks, blocks[1:]...)
+					} else {
+						s.endBatchLocked()
 					}
+				} else {
+					s.endBatchLocked()
 				}
 				continue
 			}
 
+			s.endBatchLocked()
 			// Queue empty: emit encrypted FixedBlockSize chaff unless Dormant.
 			if !s.IsDormant() {
 				blk := shapedBlock{data: s.packer.MakeChaffBlock(blockSize)}

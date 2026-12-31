@@ -46,7 +46,121 @@ const (
 	DefaultProbeStandbyInterval = 60 * time.Second
 	DefaultFailbackHealthy      = 3
 	DefaultFailbackIdleKBps     = 200.0
+
+	DefaultSoftDegradeWindow  = 5 * time.Second
+	DefaultQualityWindow      = 10 * time.Second
+	DefaultPromotionGainRatio = 0.75
+	DefaultPromotionGainMs    = 30.0
+	DefaultSoftSwitchHold     = 30 * time.Second
 )
+
+// TCPMetricsSettings configures periodic kernel TCP_INFO / TCP_MAXSEG polling.
+type TCPMetricsSettings struct {
+	Enabled            bool     `json:"enabled"`
+	ActiveInterval     Duration `json:"active_interval,omitempty"`
+	SuspectInterval    Duration `json:"suspect_interval,omitempty"`
+	IdleInterval       Duration `json:"idle_interval,omitempty"`
+	HotStandbyInterval Duration `json:"hot_standby_interval,omitempty"`
+}
+
+// DefaultTCPMetricsSettings returns the DirectL3 v1.3 Phase 1 telemetry polling defaults.
+func DefaultTCPMetricsSettings() TCPMetricsSettings {
+	return TCPMetricsSettings{
+		Enabled:            true,
+		ActiveInterval:     Duration(TCPMetricsIntervalActive),
+		SuspectInterval:    Duration(TCPMetricsIntervalSuspect),
+		IdleInterval:       Duration(TCPMetricsIntervalIdle),
+		HotStandbyInterval: Duration(TCPMetricsIntervalHotStandby),
+	}
+}
+
+// NormalizeAndValidate fills missing defaults and validates polling intervals.
+func (s *TCPMetricsSettings) NormalizeAndValidate() error {
+	if s.ActiveInterval < 0 || s.SuspectInterval < 0 || s.IdleInterval < 0 || s.HotStandbyInterval < 0 {
+		return errors.New("tcp_metrics intervals must be >= 0")
+	}
+	if s.ActiveInterval == 0 {
+		s.ActiveInterval = Duration(TCPMetricsIntervalActive)
+	}
+	if s.SuspectInterval == 0 {
+		s.SuspectInterval = Duration(TCPMetricsIntervalSuspect)
+	}
+	if s.IdleInterval == 0 {
+		s.IdleInterval = Duration(TCPMetricsIntervalIdle)
+	}
+	if s.HotStandbyInterval == 0 {
+		s.HotStandbyInterval = Duration(TCPMetricsIntervalHotStandby)
+	}
+	return nil
+}
+
+// FlowScheduleSettings configures same-path graduated Flowlet and Emergency Stall migration.
+type FlowScheduleSettings struct {
+	Mode               string   `json:"mode,omitempty"` // "adaptive" (default) or "static"
+	Migration          bool     `json:"migration"`
+	StallMin           Duration `json:"stall_min,omitempty"`
+	MigrationGainMs    float64  `json:"migration_gain_ms,omitempty"`
+	MigrationGainRatio float64  `json:"migration_gain_ratio,omitempty"`
+}
+
+// DefaultFlowScheduleSettings returns the DirectL3 v1.3 Phase 1 flow scheduler defaults.
+func DefaultFlowScheduleSettings() FlowScheduleSettings {
+	def := DefaultFlowScheduleConfig()
+	return FlowScheduleSettings{
+		Mode:               "adaptive",
+		Migration:          true,
+		StallMin:           Duration(def.EmergencyAckStallMin),
+		MigrationGainMs:    float64(def.NormalMinDeltaETA) / float64(time.Millisecond),
+		MigrationGainRatio: def.NormalMinETARatio,
+	}
+}
+
+// NormalizeAndValidate fills missing defaults and validates flow scheduling settings.
+func (s *FlowScheduleSettings) NormalizeAndValidate() error {
+	s.Mode = strings.ToLower(strings.TrimSpace(s.Mode))
+	if s.Mode == "" {
+		s.Mode = "adaptive"
+	}
+	if s.Mode != "adaptive" && s.Mode != "static" {
+		return fmt.Errorf("invalid flow_schedule.mode %q: must be \"adaptive\" or \"static\"", s.Mode)
+	}
+	if s.StallMin < 0 {
+		return fmt.Errorf("flow_schedule.stall_min %v must be >= 0", s.StallMin.Duration())
+	}
+	if s.MigrationGainMs < 0 {
+		return fmt.Errorf("flow_schedule.migration_gain_ms %v must be >= 0", s.MigrationGainMs)
+	}
+	if s.MigrationGainRatio < 0 {
+		return fmt.Errorf("flow_schedule.migration_gain_ratio %v must be >= 0", s.MigrationGainRatio)
+	}
+	def := DefaultFlowScheduleConfig()
+	if s.StallMin == 0 {
+		s.StallMin = Duration(def.EmergencyAckStallMin)
+	}
+	if s.MigrationGainMs == 0 {
+		s.MigrationGainMs = float64(def.NormalMinDeltaETA) / float64(time.Millisecond)
+	}
+	if s.MigrationGainRatio == 0 {
+		s.MigrationGainRatio = def.NormalMinETARatio
+	}
+	return nil
+}
+
+// ToFlowScheduleConfig translates user settings into a FlowScheduleConfig.
+func (s FlowScheduleSettings) ToFlowScheduleConfig() FlowScheduleConfig {
+	cfg := DefaultFlowScheduleConfig()
+	if d := s.StallMin.Duration(); d > 0 {
+		cfg.EmergencyAckStallMin = d
+	}
+	if s.MigrationGainMs > 0 {
+		cfg.NormalMinDeltaETA = time.Duration(s.MigrationGainMs * float64(time.Millisecond))
+	}
+	if s.MigrationGainRatio > 1.0 {
+		cfg.NormalMinETARatio = s.MigrationGainRatio
+	}
+	cfg.normalize()
+	return cfg
+}
 
 // Duration wraps time.Duration for human-readable JSON marshaling/unmarshaling.
 type Duration time.Duration
@@ -119,6 +233,14 @@ type EntryFailoverConfig struct {
 	ProbeStandbyInterval  Duration `json:"probe_standby_interval"`  // default 60s
 	FailbackHealthyChecks int      `json:"failback_healthy_checks"` // default 3
 	FailbackIdleKBps      float64  `json:"failback_idle_kbps"`      // default 200
+
+	// DirectL3 v1.3 Phase 1 Adaptive Primary Grey-Failure controls (default false for v1.2 compat).
+	AdaptivePrimary    bool     `json:"adaptive_primary,omitempty"`
+	SoftDegradeWindow  Duration `json:"soft_degrade_window,omitempty"`
+	QualityWindow      Duration `json:"quality_window,omitempty"`
+	PromotionGainRatio float64  `json:"promotion_gain_ratio,omitempty"`
+	PromotionGainMs    float64  `json:"promotion_gain_ms,omitempty"`
+	SoftSwitchHold     Duration `json:"soft_switch_hold,omitempty"`
 }
 
 // DefaultEntryFailoverConfig returns the Rev 2 default multi-entry failover config.
@@ -156,17 +278,43 @@ func (c *EntryFailoverConfig) NormalizeAndValidate() error {
 	if c.FailbackIdleKBps <= 0 {
 		c.FailbackIdleKBps = DefaultFailbackIdleKBps
 	}
+	if c.SoftDegradeWindow < 0 || c.QualityWindow < 0 || c.SoftSwitchHold < 0 {
+		return errors.New("entry_failover adaptive durations must be >= 0")
+	}
+	if c.PromotionGainRatio < 0 || c.PromotionGainMs < 0 {
+		return errors.New("entry_failover promotion thresholds must be >= 0")
+	}
+	if c.AdaptivePrimary {
+		if c.SoftDegradeWindow == 0 {
+			c.SoftDegradeWindow = Duration(DefaultSoftDegradeWindow)
+		}
+		if c.QualityWindow == 0 {
+			c.QualityWindow = Duration(DefaultQualityWindow)
+		}
+		if c.PromotionGainRatio == 0 {
+			c.PromotionGainRatio = DefaultPromotionGainRatio
+		}
+		if c.PromotionGainMs == 0 {
+			c.PromotionGainMs = DefaultPromotionGainMs
+		}
+		if c.SoftSwitchHold == 0 {
+			c.SoftSwitchHold = Duration(DefaultSoftSwitchHold)
+		}
+	}
 	return nil
 }
 
 // Config holds all runtime settings for DirectL3 v1.0 client or server.
 type Config struct {
-	PathLayout  []LaneSpec       `json:"path_layout,omitempty"`
-	ListenPaths map[uint16]uint8 `json:"listen_paths,omitempty"`
-	layout      *PathLayout
-	Mode        string `json:"mode"`             // "client" or "server"
-	Transport   string `json:"transport"`        // "reality-std" (default), "lowentropy", or "connect-ip"
-	Framer      string `json:"framer,omitempty"` // legacy alias for Transport
+	LayoutVersion  uint8            `json:"layout_version,omitempty"`
+	PathLayout     []LaneSpec       `json:"path_layout,omitempty"`
+	CompatLayoutV1 []LaneSpec       `json:"compat_layout_v1,omitempty"`
+	ListenPaths    map[uint16]uint8 `json:"listen_paths,omitempty"`
+	layout         *PathLayout
+	compatLayoutV1 *PathLayout
+	Mode           string `json:"mode"`             // "client" or "server"
+	Transport      string `json:"transport"`        // "reality-std" (default), "lowentropy", or "connect-ip"
+	Framer         string `json:"framer,omitempty"` // legacy alias for Transport
 
 	// Server multi-listen (single exit process sharing PeerTable & TUN).
 	ListenAddrs []string `json:"listen_addrs,omitempty"` // e.g. [":443", ":8443"]
@@ -207,18 +355,22 @@ type Config struct {
 	Lanes            int    `json:"lanes"`
 	BulkQueueCap     int    `json:"bulk_queue_cap"`
 	BulkECNThreshold int    `json:"bulk_ecn_threshold"`
-	ExpressQueueCap  int    `json:"express_queue_cap"`
-	NotsentLowat     int    `json:"notsent_lowat"`
-	UserTimeoutMs    int    `json:"user_timeout_ms"`
-	BulkCC           string `json:"bulk_cc"`
-	BrutalMbps       int    `json:"brutal_mbps,omitempty"`
-	BrutalCwndGain   uint32 `json:"brutal_cwnd_gain"`
+	ExpressQueueCap     int    `json:"express_queue_cap"`
+	NotsentLowat        int    `json:"notsent_lowat"`
+	DynamicNotsentLowat bool   `json:"dynamic_notsent_lowat,omitempty"`
+	UserTimeoutMs       int    `json:"user_timeout_ms"`
+	BulkCC              string `json:"bulk_cc"`
+	BrutalMbps          int    `json:"brutal_mbps,omitempty"`
+	BrutalCwndGain      uint32 `json:"brutal_cwnd_gain"`
 
-	// Embedded DirectL3 v1.0 subsystem configs.
-	TFC           TFCConfig           `json:"tfc"`
-	Health        HealthConfig        `json:"health"`
-	Lifecycle     LifecycleConfig     `json:"lifecycle"`
-	FallbackGuard FallbackGuardConfig `json:"fallback_guard"`
+	// Embedded DirectL3 v1.0 / v1.3 subsystem configs.
+	TFC           TFCConfig            `json:"tfc"`
+	Health        HealthConfig         `json:"health"`
+	Lifecycle     LifecycleConfig      `json:"lifecycle"`
+	FallbackGuard FallbackGuardConfig  `json:"fallback_guard"`
+	TCPMetrics    TCPMetricsSettings   `json:"tcp_metrics,omitempty"`
+	FlowSchedule  FlowScheduleSettings `json:"flow_schedule,omitempty"`
+	LaneScaling   LaneScalingConfig    `json:"lane_scaling,omitempty"`
 
 	// Operational timers & stats.
 	DrainIdle              Duration `json:"drain_idle"`
@@ -250,6 +402,7 @@ func DefaultConfig() Config {
 		BulkECNThreshold:       DefaultBulkECNThreshold,
 		ExpressQueueCap:        DefaultExpressQueueCap,
 		NotsentLowat:           DefaultNotsentLowat,
+		DynamicNotsentLowat:    true,
 		UserTimeoutMs:          DefaultTCPUserTimeoutMs,
 		BulkCC:                 DefaultBulkCC,
 		BrutalCwndGain:         DefaultBrutalCwndGain,
@@ -257,6 +410,9 @@ func DefaultConfig() Config {
 		Health:                 DefaultHealthConfig(),
 		Lifecycle:              DefaultLifecycleConfig(),
 		FallbackGuard:          DefaultFallbackGuardConfig(),
+		TCPMetrics:             DefaultTCPMetricsSettings(),
+		FlowSchedule:           DefaultFlowScheduleSettings(),
+		LaneScaling:            DefaultLaneScalingConfig(),
 		DrainIdle:              Duration(DefaultDrainIdle),
 		DrainMax:               Duration(DefaultDrainMax),
 		StatsInterval:          Duration(DefaultStatsInterval),
@@ -437,6 +593,18 @@ func unmarshalTFCConfigJSON(raw json.RawMessage, dst *TFCConfig) error {
 			if n, ok := asInt(v); ok {
 				dst.QueueCap = n
 			}
+		case "mss_alignment", "mssalignment":
+			if s, ok := v.(string); ok {
+				dst.MSSAlignment = s
+			}
+		case "adaptive_gap_chaff", "adaptivegapchaff":
+			if b, ok := v.(bool); ok {
+				dst.AdaptiveGapChaff = b
+			}
+		case "bulk_expansion_target", "bulkexpansiontarget":
+			if f, ok := v.(float64); ok {
+				dst.BulkExpansionTarget = f
+			}
 		}
 	}
 	// Keep explicit partial overrides (e.g. max_block: 1360 without buckets) cleanly consistent
@@ -531,6 +699,46 @@ func unmarshalHealthConfigJSON(raw json.RawMessage, dst *HealthConfig) error {
 				return fmt.Errorf("rtt_probe_interval: %w", err)
 			}
 			dst.RTTProbeInterval = d
+		case "adaptive_pong_timeout", "adaptivepongtimeout":
+			if b, ok := v.(bool); ok {
+				dst.AdaptivePongTimeout = b
+			}
+		case "pong_timeout_min", "pongtimeoutmin":
+			d, err := parseFlexibleDuration(v)
+			if err != nil {
+				return fmt.Errorf("pong_timeout_min: %w", err)
+			}
+			dst.PongTimeoutMin = d
+		case "pong_timeout_max", "pongtimeoutmax":
+			d, err := parseFlexibleDuration(v)
+			if err != nil {
+				return fmt.Errorf("pong_timeout_max: %w", err)
+			}
+			dst.PongTimeoutMax = d
+		case "data_write_timeout", "datawritetimeout":
+			d, err := parseFlexibleDuration(v)
+			if err != nil {
+				return fmt.Errorf("data_write_timeout: %w", err)
+			}
+			dst.DataWriteTimeout = d
+		case "control_write_timeout", "controlwritetimeout":
+			d, err := parseFlexibleDuration(v)
+			if err != nil {
+				return fmt.Errorf("control_write_timeout: %w", err)
+			}
+			dst.ControlWriteTimeout = d
+		case "no_progress_timeout", "noprogresstimeout":
+			d, err := parseFlexibleDuration(v)
+			if err != nil {
+				return fmt.Errorf("no_progress_timeout: %w", err)
+			}
+			dst.NoProgressTimeout = d
+		case "soft_replace_after", "softreplaceafter":
+			d, err := parseFlexibleDuration(v)
+			if err != nil {
+				return fmt.Errorf("soft_replace_after: %w", err)
+			}
+			dst.SoftReplaceAfter = d
 		}
 	}
 	return nil
@@ -905,8 +1113,12 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.Lanes <= 0 {
 		c.Lanes = DefaultLanes
 	}
-	if c.Lanes < 1 || c.Lanes > 16 {
-		return fmt.Errorf("lanes %d out of range [1..16]", c.Lanes)
+	maxLanes := maxLayoutLanesV1
+	if c.layout != nil && c.layout.Version == LayoutVersionV2 {
+		maxLanes = MaxLayoutLanesV13
+	}
+	if c.Lanes < 1 || c.Lanes > maxLanes {
+		return fmt.Errorf("lanes %d out of range [1..%d]", c.Lanes, maxLanes)
 	}
 	if c.BulkQueueCap <= 0 {
 		c.BulkQueueCap = DefaultBulkQueueCap
@@ -947,6 +1159,15 @@ func (c *Config) NormalizeAndValidate() error {
 		c.Health.DormantKeepaliveMax = c.Lifecycle.DormantKeepaliveMax
 	}
 	if err := c.Health.NormalizeAndValidate(); err != nil {
+		return err
+	}
+	if err := c.TCPMetrics.NormalizeAndValidate(); err != nil {
+		return err
+	}
+	if err := c.FlowSchedule.NormalizeAndValidate(); err != nil {
+		return err
+	}
+	if err := c.LaneScaling.NormalizeAndValidate(); err != nil {
 		return err
 	}
 	c.FallbackGuard.normalize()

@@ -2,6 +2,8 @@ package directl3
 
 import (
 	"encoding/binary"
+	"math"
+	"sync"
 )
 
 const (
@@ -14,6 +16,11 @@ const (
 	TCPFlagRST = 0x04
 	TCPFlagPSH = 0x08
 	TCPFlagACK = 0x10
+	TCPFlagURG = 0x20
+	TCPFlagECE = 0x40
+	TCPFlagCWR = 0x80
+
+	DefaultDupACKTrackerCapacity = 2048
 
 	ExpressMaxBytes = 180
 
@@ -36,6 +43,9 @@ type PacketMeta struct {
 	SrcPort    uint16
 	DstPort    uint16
 	TCPFlags   uint8
+	TCPSeq     uint32
+	TCPAck     uint32
+	TCPWindow  uint16
 	PayloadOff int
 	PayloadLen int
 
@@ -49,6 +59,31 @@ type PacketMeta struct {
 	IsTLSClientHello bool
 	IsTCPSYN         bool // TCP SYN or SYN-ACK
 	IsTCPFINRST      bool // TCP FIN or RST
+	IsPureACK        bool // IPv4, unfragmented, ValidTCPHeader, ACK=1, SYN/FIN/RST=0, PayloadLen=0
+	HasSACK          bool // Valid TCP SACK option (Kind=5) present
+	HasECE           bool // TCP ECE flag (0x40)
+	HasCWR           bool // TCP CWR flag (0x80)
+	ValidTCPHeader   bool // TCP header length and data offset validated within TotalLen
+}
+
+// FlowTuple5 uniquely identifies a directional IPv4 5-tuple without hash collisions.
+type FlowTuple5 struct {
+	SrcIP   [4]byte
+	DstIP   [4]byte
+	SrcPort uint16
+	DstPort uint16
+	Proto   uint8
+}
+
+// DirectionalTuple returns the directional IPv4 5-tuple key for this packet.
+func (m PacketMeta) DirectionalTuple() FlowTuple5 {
+	return FlowTuple5{
+		SrcIP:   m.SrcIP,
+		DstIP:   m.DstIP,
+		SrcPort: m.SrcPort,
+		DstPort: m.DstPort,
+		Proto:   m.Proto,
+	}
 }
 
 // ParseAndClassify inspects an IPv4 (or minimal IPv6) packet from TUN and
@@ -110,11 +145,23 @@ func parseIPv4(pkt []byte) PacketMeta {
 		if m.TotalLen >= m.IHL+20 {
 			m.SrcPort = binary.BigEndian.Uint16(pkt[m.IHL : m.IHL+2])
 			m.DstPort = binary.BigEndian.Uint16(pkt[m.IHL+2 : m.IHL+4])
+			m.TCPSeq = binary.BigEndian.Uint32(pkt[m.IHL+4 : m.IHL+8])
+			m.TCPAck = binary.BigEndian.Uint32(pkt[m.IHL+8 : m.IHL+12])
 			dataOff := int(pkt[m.IHL+12]>>4) * 4
 			m.TCPFlags = pkt[m.IHL+13]
+			m.TCPWindow = binary.BigEndian.Uint16(pkt[m.IHL+14 : m.IHL+16])
 			if dataOff >= 20 && m.IHL+dataOff <= m.TotalLen {
+				m.ValidTCPHeader = true
 				m.PayloadOff = m.IHL + dataOff
 				m.PayloadLen = m.TotalLen - m.PayloadOff
+				m.HasECE = (m.TCPFlags & TCPFlagECE) != 0
+				m.HasCWR = (m.TCPFlags & TCPFlagCWR) != 0
+				m.IsPureACK = (m.TCPFlags&TCPFlagACK) != 0 &&
+					(m.TCPFlags&(TCPFlagSYN|TCPFlagFIN|TCPFlagRST)) == 0 &&
+					m.PayloadLen == 0
+				if dataOff > 20 {
+					m.HasSACK = parseTCPOptionsHasSACK(pkt[m.IHL+20 : m.IHL+dataOff])
+				}
 			}
 		}
 	case ProtoUDP:
@@ -180,11 +227,20 @@ func parseIPv6(pkt []byte) PacketMeta {
 		if len(pkt) >= hdrLen+20 {
 			m.SrcPort = binary.BigEndian.Uint16(pkt[hdrLen : hdrLen+2])
 			m.DstPort = binary.BigEndian.Uint16(pkt[hdrLen+2 : hdrLen+4])
+			m.TCPSeq = binary.BigEndian.Uint32(pkt[hdrLen+4 : hdrLen+8])
+			m.TCPAck = binary.BigEndian.Uint32(pkt[hdrLen+8 : hdrLen+12])
 			dataOff := int(pkt[hdrLen+12]>>4) * 4
 			m.TCPFlags = pkt[hdrLen+13]
+			m.TCPWindow = binary.BigEndian.Uint16(pkt[hdrLen+14 : hdrLen+16])
 			if dataOff >= 20 && hdrLen+dataOff <= len(pkt) {
+				m.ValidTCPHeader = true
 				m.PayloadOff = hdrLen + dataOff
 				m.PayloadLen = len(pkt) - m.PayloadOff
+				m.HasECE = (m.TCPFlags & TCPFlagECE) != 0
+				m.HasCWR = (m.TCPFlags & TCPFlagCWR) != 0
+				if dataOff > 20 {
+					m.HasSACK = parseTCPOptionsHasSACK(pkt[hdrLen+20 : hdrLen+dataOff])
+				}
 			}
 		}
 	case ProtoUDP:
@@ -418,4 +474,263 @@ func HasECT(pkt []byte) bool {
 		return ecn == ECNECT0 || ecn == ECNECT1
 	}
 	return false
+}
+
+// parseTCPOptionsHasSACK safely parses TCP options and reports whether a valid
+// SACK option (Kind=5 with at least one 8-byte SACK block: len >= 10 && (len-2)%8 == 0)
+// is present. Strict bounds checks prevent panics or infinite loops on malformed options.
+func parseTCPOptionsHasSACK(opts []byte) bool {
+	hasSACK := false
+	for i := 0; i < len(opts); {
+		kind := opts[i]
+		switch kind {
+		case 0: // End of Option List (EOL)
+			return hasSACK
+		case 1: // No-Operation (NOP)
+			i++
+		default:
+			if i+1 >= len(opts) {
+				return false
+			}
+			optLen := int(opts[i+1])
+			if optLen < 2 || i+optLen > len(opts) {
+				return false
+			}
+			if kind == 5 { // SACK (RFC 2018): len = 2 + 8*n
+				if (optLen-2)%8 != 0 {
+					return false
+				}
+				if optLen >= 10 {
+					hasSACK = true
+				}
+			}
+			i += optLen
+		}
+	}
+	return hasSACK
+}
+
+// DupACKResult summarizes duplicate pure-ACK and window-update detection for a packet.
+type DupACKResult struct {
+	IsDupACK     bool // Consecutive pure ACK with identical TCPAck and non-zero TCPWindow
+	DupCount     int  // Consecutive duplicate pure ACK count (1 on 2nd identical pure ACK, ...)
+	WindowUpdate bool // Pure ACK with same TCPAck but changed TCPWindow
+	WindowReopen bool // Advertised window opened from 0 to >0
+}
+
+type dupACKNode struct {
+	key        FlowTuple5
+	lastAck    uint32
+	lastWindow uint16
+	dupCount   uint16
+	hasPureACK bool
+	used       bool
+	prev       int32
+	next       int32
+}
+
+// DupACKTracker is a bounded O(1) LRU tracker keyed by directional IPv4 5-tuple
+// that identifies consecutive duplicate pure TCP ACKs while excluding window
+// updates, zero-window advertisements, and SYN/FIN/RST control segments.
+type DupACKTracker struct {
+	mu        sync.Mutex
+	cap       int
+	index     map[FlowTuple5]int32
+	nodes     []dupACKNode
+	head      int32
+	tail      int32
+	freeHead  int32
+	nextAlloc int32
+	count     int
+}
+
+// NewDupACKTracker constructs a bounded DupACKTracker with the given capacity
+// (defaults to DefaultDupACKTrackerCapacity if capacity <= 0).
+func NewDupACKTracker(capacity int) *DupACKTracker {
+	if capacity <= 0 {
+		capacity = DefaultDupACKTrackerCapacity
+	}
+	return &DupACKTracker{
+		cap:      capacity,
+		index:    make(map[FlowTuple5]int32, min(capacity, 256)),
+		nodes:    make([]dupACKNode, capacity),
+		head:     -1,
+		tail:     -1,
+		freeHead: -1,
+	}
+}
+
+// Len returns the number of directional flows currently tracked.
+func (t *DupACKTracker) Len() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.count
+}
+
+// Reset clears all tracked directional flow states.
+func (t *DupACKTracker) Reset() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	clear(t.index)
+	clear(t.nodes)
+	t.head = -1
+	t.tail = -1
+	t.freeHead = -1
+	t.nextAlloc = 0
+	t.count = 0
+}
+
+// Observe inspects a parsed PacketMeta and returns whether it is a consecutive
+// duplicate pure ACK (or window update / reopen) on its directional 5-tuple.
+func (t *DupACKTracker) Observe(m PacketMeta) DupACKResult {
+	if m.Version != 4 || m.Proto != ProtoTCP || m.Fragmented || !m.ValidTCPHeader {
+		return DupACKResult{}
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	key := m.DirectionalTuple()
+
+	// SYN / FIN / RST reset any duplicate-ACK streak for this directional flow.
+	if (m.TCPFlags & (TCPFlagSYN | TCPFlagFIN | TCPFlagRST)) != 0 {
+		if idx, ok := t.index[key]; ok {
+			t.removeLocked(idx)
+		}
+		return DupACKResult{}
+	}
+
+	// Non-pure-ACK segments (data-bearing or without ACK flag) break any consecutive
+	// pure-ACK streak while keeping last seen ACK/Window synchronized.
+	if !m.IsPureACK {
+		if idx, ok := t.index[key]; ok {
+			node := &t.nodes[idx]
+			node.hasPureACK = false
+			node.dupCount = 0
+			if (m.TCPFlags & TCPFlagACK) != 0 {
+				node.lastAck = m.TCPAck
+				node.lastWindow = m.TCPWindow
+			}
+			t.moveToFrontLocked(idx)
+		}
+		return DupACKResult{}
+	}
+
+	idx, ok := t.index[key]
+	if !ok {
+		idx = t.allocLocked()
+		t.nodes[idx] = dupACKNode{
+			key:        key,
+			lastAck:    m.TCPAck,
+			lastWindow: m.TCPWindow,
+			dupCount:   0,
+			hasPureACK: true,
+			used:       true,
+			prev:       -1,
+			next:       -1,
+		}
+		t.index[key] = idx
+		t.pushFrontLocked(idx)
+		t.count++
+		return DupACKResult{}
+	}
+
+	t.moveToFrontLocked(idx)
+	node := &t.nodes[idx]
+
+	if node.hasPureACK && m.TCPAck == node.lastAck {
+		if m.TCPWindow != node.lastWindow {
+			reopen := node.lastWindow == 0 && m.TCPWindow > 0
+			node.lastWindow = m.TCPWindow
+			node.dupCount = 0
+			return DupACKResult{
+				WindowUpdate: true,
+				WindowReopen: reopen,
+			}
+		}
+		if m.TCPWindow == 0 {
+			// Zero-window advertisement is flow control, not packet-loss DupACK.
+			node.dupCount = 0
+			return DupACKResult{}
+		}
+		if node.dupCount < math.MaxUint16 {
+			node.dupCount++
+		}
+		return DupACKResult{
+			IsDupACK: true,
+			DupCount: int(node.dupCount),
+		}
+	}
+
+	reopen := m.TCPAck == node.lastAck && node.lastWindow == 0 && m.TCPWindow > 0
+	node.lastAck = m.TCPAck
+	node.lastWindow = m.TCPWindow
+	node.dupCount = 0
+	node.hasPureACK = true
+	return DupACKResult{
+		WindowReopen: reopen,
+	}
+}
+
+func (t *DupACKTracker) allocLocked() int32 {
+	if t.freeHead != -1 {
+		idx := t.freeHead
+		t.freeHead = t.nodes[idx].next
+		return idx
+	}
+	if int(t.nextAlloc) < t.cap {
+		idx := t.nextAlloc
+		t.nextAlloc++
+		return idx
+	}
+	// Evict least recently used (tail).
+	evict := t.tail
+	t.unlinkLocked(evict)
+	delete(t.index, t.nodes[evict].key)
+	t.count--
+	return evict
+}
+
+func (t *DupACKTracker) removeLocked(idx int32) {
+	t.unlinkLocked(idx)
+	delete(t.index, t.nodes[idx].key)
+	t.nodes[idx] = dupACKNode{next: t.freeHead}
+	t.freeHead = idx
+	t.count--
+}
+
+func (t *DupACKTracker) pushFrontLocked(idx int32) {
+	t.nodes[idx].prev = -1
+	t.nodes[idx].next = t.head
+	if t.head != -1 {
+		t.nodes[t.head].prev = idx
+	} else {
+		t.tail = idx
+	}
+	t.head = idx
+}
+
+func (t *DupACKTracker) unlinkLocked(idx int32) {
+	p := t.nodes[idx].prev
+	n := t.nodes[idx].next
+	if p != -1 {
+		t.nodes[p].next = n
+	} else {
+		t.head = n
+	}
+	if n != -1 {
+		t.nodes[n].prev = p
+	} else {
+		t.tail = p
+	}
+	t.nodes[idx].prev = -1
+	t.nodes[idx].next = -1
+}
+
+func (t *DupACKTracker) moveToFrontLocked(idx int32) {
+	if t.head == idx {
+		return
+	}
+	t.unlinkLocked(idx)
+	t.pushFrontLocked(idx)
 }

@@ -8,11 +8,11 @@ A single-binary, multi-lane, multi-path **Layer-3 IPv4 tunnel protocol** written
 ## Capabilities
 
 - **Native Stack Preservation**: Forwards raw Layer-3 IPv4 packets over TUN without TCP termination or TLS re-origination. Endpoints negotiate TCP, TLS 1.3 (JA3/JA4, post-quantum key shares), and HTTP/2 directly with destination servers.
-- **Multi-Topology Path Convergence**: Converges multiple L4 ingress paths (primary, hot standby, and on-demand cold standbys via stateless L4 DNAT/SNAT relays or direct links) onto a single exit peer context, TUN address, and NAT state. Maintains minimal steady-state sockets (e.g., `3` primary + `1` verified hot standby across a `9`-slot layout), enforces strict single-active-path forwarding by default, and synchronizes active path state bidirectionally using a 7-byte generation-monotonic `CtrlPathState (0x07)` frame with CRC32C topology verification.
-- **Shadow Warmup & Verified MBB**: Separates path readiness (`Dialing → Authenticated → Attached → Verified`) from traffic forwarding. Multi-lane degradation triggers hot-standby verification and on-demand cold-standby warmup; make-before-break lane rolls validate candidates end-to-end before atomic swap; cross-path correlated handshake failures pause planned rolls while preserving active sessions.
-- **Coherent Timing & Flow Affinity**: Bidirectional TCP handshake-phase lane coherency (`24 KiB` / `8s`), sample-weighted `RTTVar` + three-layer queue sojourn scoring, independent 1024-entry non-DNS UDP flow affinity with IPv4 fragment-first routing, zero-wait immediate flush, and MTU-aligned `1424 B` outer blocks keep `TCP ≈ TLS ≈ HTTP` round-trip timing close to direct links (`~1:1:1`).
-- **Pluggable Transports & TFC Shaping**: Supports `reality-std` (TLS 1.3 with bounded two-phase fallback isolation), RFC 9484 HTTP/2 `CONNECT-IP`, and `lowentropy` framing, paired with `stealth-bucket` (`[256, 512, 1024, 1424]`), `tfc-cbr`, or `perf` shaping, epoch-isolated queuing, bounded socket writes, and RFC 1624 ECN CE marking.
-- **Per-Peer Isolation & Telemetry**: Isolated per-peer pools with IPv4 source anti-spoofing, per-listener handshake counters, `~8s` bidirectional blackhole detection with unacked-TX tracking, and online `SIGHUP` peer credential reload/revocation.
+- **Multi-Topology Path Convergence & Elastic Scaling**: Converges multiple L4 ingress paths (primary, dynamically elected hot standby, and on-demand cold standbys via stateless L4 DNAT/SNAT relays or direct links) onto a single exit peer context, TUN address, and NAT state. Supports 20-slot `LayoutVersionV2` elastic `5+1+0+0` scaling (full `1 Express + 4 Bulk` lanes on whichever path is active, `1` live hot standby, `0` cold sockets — `6` steady-state sockets total) with dual-layout v1.2 compatibility and 7-byte generation-monotonic `CtrlPathState (0x07)` sync.
+- **Adaptive Primary & Bidirectional Telemetry**: Combines Linux `TCP_INFO` / `TCP_MAXSEG` kernel telemetry, post-publish `CtrlFeatures (0x08)` negotiation, 28-byte downlink `CtrlPathTelemetry (0x09)`, and bounded authenticated capacity probing (`CtrlPathProbe* 0x0C–0x0E`) to detect soft-degraded grey failures, reject capacity-starved standbys, and promote healthier paths under strict single-active-path forwarding.
+- **Packet-Layer Loss & Queue Resilience**: Aligns outer TFC blocks to negotiated `TCP_MAXSEG` (`preserve-ip` dual-cap or `unified-mtu`), migrates graduated flows off stalled same-path Bulk lanes via ETA Flowlet/stall scheduling without disturbing handshake coherency (`24 KiB` / `8s`), prioritizes pure TCP ACK/SACK packets via dedicated preemption queues, dynamically scales `TCP_NOTSENT_LOWAT` with 64-bucket DRR fairness, suppresses gap chaff under congestion/loss, and replaces degraded lanes via TCP-progress-aware Soft-Replace MBB (`DataWriteTimeout 8s`, adaptive `PongTimeout`, `CtrlLaneAdvisory 0x0F`).
+- **Pluggable Transports & TFC Shaping**: Supports `reality-std` (TLS 1.3 with bounded two-phase fallback isolation), RFC 9484 HTTP/2 `CONNECT-IP`, and `lowentropy` framing, paired with `stealth-bucket` (`[256, 512, 1024, 1424]`), `tfc-cbr`, or `perf` shaping, epoch-isolated queuing, and RFC 1624 ECN CE marking.
+- **Per-Peer Isolation & Telemetry**: Isolated per-peer pools with IPv4 source anti-spoofing, per-listener handshake counters, `<= 10s` bidirectional blackhole detection, and online `SIGHUP` peer credential reload/revocation.
 
 ## Protocol Comparison
 
@@ -21,9 +21,9 @@ A single-binary, multi-lane, multi-path **Layer-3 IPv4 tunnel protocol** written
 | **Native Endpoint TCP / TLS / JA4 Stack** | Re-originated | Preserved | Preserved | **Preserved** |
 | **Outer Transport** | TCP / TLS | UDP | HTTP/2 (TCP) / HTTP/3 | **Pure TCP** (`reality-std` / `connect-ip` / `lowentropy`) |
 | **Natural `TCP : TLS : HTTP` Timing** | Relay / split artifacts | Natural (`~1:1:1`) | Single stream | **Coherent (`~1:1:1` median)** |
-| **Multi-Lane HoL Loss Mitigation** | No | N/A (UDP) | Single stream | **Yes (per-path lanes + ECN + dual-send)** |
-| **Multi-Topology Single-Exit Failover** | Drops TCP | Single endpoint | Single endpoint | **Yes (1 primary + hot + cold, `CtrlPathState`)** |
-| **Built-in Traffic Shaping (TFC)** | No | No | No | **Yes (`stealth-bucket` / `tfc-cbr` / `perf`)** |
+| **Multi-Lane HoL & Stalled-Lane Recovery** | No | N/A (UDP) | Single stream | **Yes (`1+4` Bulk + ETA Flowlet + ACK priority)** |
+| **Multi-Topology Adaptive Failover** | Drops TCP | Single endpoint | Single endpoint | **Yes (`5+1+0+0`, downlink telemetry, capacity probe)** |
+| **Built-in Traffic Shaping (TFC)** | No | No | No | **Yes (MSS-aligned `stealth-bucket` / `tfc-cbr` / `perf`)** |
 
 ## Benchmark Results
 
@@ -53,12 +53,13 @@ Short HTTPS `204` requests (`12` samples) under `24%` random downlink packet los
 | Single TCP Lane (`lanes=1`) | 356.6 ms | 1975.0 ms | `5 / 12` |
 | **DirectL3 5-Lane Pool (`lanes=5`)** | **285.4 ms** | **709.1 ms** (`-64%`) | **`1 / 12`** |
 
-### 4. Multi-Topology Single-Exit Profile (4 Paths / 9 Slots)
+### 4. Multi-Topology Elastic Profile (v1.3, 4 Paths / 20 Logical Slots)
 | Metric | Value |
 | :--- | :--- |
-| Default Layout | `Path 1` Primary (`3` lanes) + `Path 2` Hot Standby (`1` lane live, `1` on-demand) + `Path 3–4` Cold Standbys (`2×2` on-demand) |
-| Steady-State Outer Sockets | `4 / 9` active (`0` cold sockets, `0` standby chaff) |
-| Path Sync Control Overhead | `7 B` (`CtrlPathState 0x07`: `CAP` / `CAP_ACK` CRC32C digest, `SET` / `ACK` monotonic generation) |
+| Default Layout | `Active Path` (`1 Express + 4 Bulk`) + Dynamic `Hot Standby` (`1 Express`) + `Cold Standbys` (`0` sockets) |
+| Steady-State Outer Sockets | `6 / 20` active (`0` cold sockets, `0` standby chaff) |
+| Path Control & Telemetry Overhead | `7 B` `CtrlPathState (0x07)` + `28 B` `CtrlPathTelemetry (0x09)` + `13 B` post-publish `CtrlFeatures (0x08)` |
+| Same-Path Stalled-Lane Recovery | Flowlet/stall ETA migration + `TCP_INFO`-aware Soft-Replace MBB (`< 10 ms` ACK preemption p95 under saturation) |
 | Verified Hot-Standby Takeover | `1 RTT` (`SET/ACK`, preserving inner TUN/NAT state and `DedupRing`) |
 
 ## License

@@ -1,0 +1,178 @@
+{
+  "mode": "server",
+  "transport": "reality-std",
+  "listen_addrs": [
+    ":443",
+    ":8443",
+    ":9443",
+    ":10443"
+  ],
+  "reality_private_key": "<output.private_key_hex from directl3 keygen>",
+  "reality_dest": "www.example.com:443",
+  "reality_server_names": [
+    "www.example.com"
+  ],
+  "peers": [
+    {
+      "id": "peer-alpha",
+      "short_id": "<output.short_id_hex from directl3 keygen>",
+      "token_hex": "<output.token_hex from directl3 keygen>",
+      "assigned_ip": "198.51.100.2"
+    }
+  ],
+  "tun_name": "tun-dl3",
+  "tun_mtu": 1380,
+  "tun_cidr": "198.51.100.1/24",
+  "layout_version": 2,
+  "lanes": 20,
+  "bulk_cc": "bbr",
+  "dynamic_notsent_lowat": true,
+  "handshake_coherent_bytes": 24576,
+  "handshake_coherent_ttl": "8s",
+  "tcp_metrics": {
+    "enabled": true,
+    "active_interval": "250ms",
+    "suspect_interval": "100ms",
+    "idle_interval": "1s",
+    "hot_standby_interval": "2s"
+  },
+  "tfc": {
+    "profile": "stealth-bucket",
+    "max_block": 1424,
+    "buckets": [
+      256,
+      512,
+      1024,
+      1424
+    ],
+    "mss_alignment": "preserve-ip",
+    "adaptive_gap_chaff": true,
+    "bulk_expansion_target": 1.12
+  },
+  "flow_schedule": {
+    "mode": "adaptive",
+    "migration": true,
+    "stall_min": "250ms",
+    "migration_gain_ms": 25,
+    "migration_gain_ratio": 1.35
+  },
+  "health": {
+    "adaptive_pong_timeout": true,
+    "pong_timeout_min": "1.5s",
+    "pong_timeout_max": "5s",
+    "data_write_timeout": "8s",
+    "control_write_timeout": "5s",
+    "no_progress_timeout": "6s",
+    "soft_replace_after": "2s"
+  },
+  "stats_interval": "10s",
+  "stats_file": "/tmp/directl3-stats.json",
+  "path_layout": [
+    {
+      "id": 0,
+      "path_id": 1,
+      "role": 1
+    },
+    {
+      "id": 1,
+      "path_id": 1,
+      "role": 2
+    },
+    {
+      "id": 2,
+      "path_id": 1,
+      "role": 2
+    },
+    {
+      "id": 3,
+      "path_id": 1,
+      "role": 2
+    },
+    {
+      "id": 4,
+      "path_id": 1,
+      "role": 2
+    },
+    {
+      "id": 5,
+      "path_id": 2,
+      "role": 1
+    },
+    {
+      "id": 6,
+      "path_id": 2,
+      "role": 2
+    },
+    {
+      "id": 7,
+      "path_id": 2,
+      "role": 2
+    },
+    {
+      "id": 8,
+      "path_id": 2,
+      "role": 2
+    },
+    {
+      "id": 9,
+      "path_id": 2,
+      "role": 2
+    },
+    {
+      "id": 10,
+      "path_id": 3,
+      "role": 1
+    },
+    {
+      "id": 11,
+      "path_id": 3,
+      "role": 2
+    },
+    {
+      "id": 12,
+      "path_id": 3,
+      "role": 2
+    },
+    {
+      "id": 13,
+      "path_id": 3,
+      "role": 2
+    },
+    {
+      "id": 14,
+      "path_id": 3,
+      "role": 2
+    },
+    {
+      "id": 15,
+      "path_id": 4,
+      "role": 1
+    },
+    {
+      "id": 16,
+      "path_id": 4,
+      "role": 2
+    },
+    {
+      "id": 17,
+      "path_id": 4,
+      "role": 2
+    },
+    {
+      "id": 18,
+      "path_id": 4,
+      "role": 2
+    },
+    {
+      "id": 19,
+      "path_id": 4,
+      "role": 2
+    }
+  ],
+  "listen_paths": {
+    "443": 1,
+    "8443": 2,
+    "9443": 3,
+    "10443": 4
+  }
+}

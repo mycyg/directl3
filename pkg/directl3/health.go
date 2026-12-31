@@ -31,6 +31,13 @@ const (
 	DefaultSojournWindowSize   = 128
 	DefaultHealthRTTAlpha      = 0.25
 	DefaultRTTProbeInterval    = 15 * time.Second
+	DefaultPongTimeoutMin      = 1500 * time.Millisecond
+	DefaultPongTimeoutMax      = 5 * time.Second
+	DefaultDataWriteTimeout    = 8 * time.Second
+	DefaultControlWriteTimeout = 5 * time.Second
+	DefaultNoProgressTimeout   = 6 * time.Second
+	DefaultSoftReplaceAfter    = 2 * time.Second
+	maxAdaptiveQueueDelayBoost = 1500 * time.Millisecond
 	pendingPingHistoryCapacity = 8
 )
 
@@ -108,6 +115,63 @@ type HealthConfig struct {
 	SojournWindowSize   int           // Ring capacity for sojourn samples (default 128)
 	RTTAlpha            float64       // EWMA smoothing factor for LaneRTT (default 0.25)
 	RTTProbeInterval    time.Duration // Optional active-lane RTT refresh interval (0 = disabled, default 15s)
+
+	// v1.3 additive adaptive health & write/progress timeout controls.
+	// Zero values preserve v1.2 static PongTimeout behavior unless enabled.
+	AdaptivePongTimeout bool          // Enable RTT/RTO/queue-aware PongTimeout (default false for v1.2 compat)
+	PongTimeoutMin      time.Duration // Adaptive PongTimeout lower bound (default 1.5s)
+	PongTimeoutMax      time.Duration // Adaptive PongTimeout upper bound (default 5s)
+	DataWriteTimeout    time.Duration // Write deadline for ordinary data blocks (default 8s)
+	ControlWriteTimeout time.Duration // Write deadline for control/probe blocks (default 5s)
+	NoProgressTimeout   time.Duration // Forward TCP ACK stall window to confirm blackhole (default 6s)
+	SoftReplaceAfter    time.Duration // Stall threshold to trigger Soft-Replace MBB (default 2s)
+}
+
+// EffectiveDataWriteTimeout returns DataWriteTimeout or DefaultDataWriteTimeout if unset.
+func (c HealthConfig) EffectiveDataWriteTimeout() time.Duration {
+	if c.DataWriteTimeout > 0 {
+		return c.DataWriteTimeout
+	}
+	return DefaultDataWriteTimeout
+}
+
+// EffectiveControlWriteTimeout returns ControlWriteTimeout or DefaultControlWriteTimeout if unset.
+func (c HealthConfig) EffectiveControlWriteTimeout() time.Duration {
+	if c.ControlWriteTimeout > 0 {
+		return c.ControlWriteTimeout
+	}
+	return DefaultControlWriteTimeout
+}
+
+// EffectiveNoProgressTimeout returns NoProgressTimeout or DefaultNoProgressTimeout if unset.
+func (c HealthConfig) EffectiveNoProgressTimeout() time.Duration {
+	if c.NoProgressTimeout > 0 {
+		return c.NoProgressTimeout
+	}
+	return DefaultNoProgressTimeout
+}
+
+// EffectiveSoftReplaceAfter returns SoftReplaceAfter or DefaultSoftReplaceAfter if unset.
+func (c HealthConfig) EffectiveSoftReplaceAfter() time.Duration {
+	if c.SoftReplaceAfter > 0 {
+		return c.SoftReplaceAfter
+	}
+	return DefaultSoftReplaceAfter
+}
+
+func (c HealthConfig) effectivePongTimeoutBounds() (minTO, maxTO time.Duration) {
+	minTO = c.PongTimeoutMin
+	if minTO <= 0 {
+		minTO = DefaultPongTimeoutMin
+	}
+	maxTO = c.PongTimeoutMax
+	if maxTO <= 0 {
+		maxTO = DefaultPongTimeoutMax
+	}
+	if minTO > maxTO {
+		maxTO = minTO
+	}
+	return minTO, maxTO
 }
 
 // DefaultHealthConfig returns the Rev 2 default health configuration.
@@ -126,6 +190,12 @@ func DefaultHealthConfig() HealthConfig {
 		SojournWindowSize:   DefaultSojournWindowSize,
 		RTTAlpha:            DefaultHealthRTTAlpha,
 		RTTProbeInterval:    DefaultRTTProbeInterval,
+		PongTimeoutMin:      DefaultPongTimeoutMin,
+		PongTimeoutMax:      DefaultPongTimeoutMax,
+		DataWriteTimeout:    DefaultDataWriteTimeout,
+		ControlWriteTimeout: DefaultControlWriteTimeout,
+		NoProgressTimeout:   DefaultNoProgressTimeout,
+		SoftReplaceAfter:    DefaultSoftReplaceAfter,
 	}
 }
 
@@ -178,6 +248,31 @@ func (c *HealthConfig) NormalizeAndValidate() error {
 	}
 	if c.RTTProbeInterval < 0 {
 		c.RTTProbeInterval = 0
+	}
+	if c.PongTimeoutMin <= 0 {
+		c.PongTimeoutMin = DefaultPongTimeoutMin
+	}
+	if c.PongTimeoutMax <= 0 {
+		c.PongTimeoutMax = DefaultPongTimeoutMax
+	}
+	if c.PongTimeoutMin > c.PongTimeoutMax {
+		return fmt.Errorf("health pong_timeout_min %v > max %v", c.PongTimeoutMin, c.PongTimeoutMax)
+	}
+	if c.DataWriteTimeout <= 0 {
+		c.DataWriteTimeout = DefaultDataWriteTimeout
+	}
+	if c.ControlWriteTimeout <= 0 {
+		c.ControlWriteTimeout = DefaultControlWriteTimeout
+	}
+	if c.NoProgressTimeout <= 0 {
+		c.NoProgressTimeout = DefaultNoProgressTimeout
+		maxProbeWindow := c.TxSilenceProbe + time.Duration(c.MaxMissedPongs)*c.PongTimeout
+		if !c.AdaptivePongTimeout && maxProbeWindow > 0 && maxProbeWindow < c.NoProgressTimeout {
+			c.NoProgressTimeout = c.TxSilenceProbe + time.Duration(max(1, c.MaxMissedPongs-1))*c.PongTimeout
+		}
+	}
+	if c.SoftReplaceAfter <= 0 {
+		c.SoftReplaceAfter = DefaultSoftReplaceAfter
 	}
 	return nil
 }
@@ -267,6 +362,20 @@ func (st *SojournTracker) Reset() {
 	st.count = 0
 }
 
+// TCPProgressHint supplies outer TCP_INFO progress telemetry to LaneHealth
+// without coupling health.go directly to OS-specific socket samplers.
+type TCPProgressHint struct {
+	Valid           bool
+	SRTT            time.Duration
+	RTTVar          time.Duration
+	RTO             time.Duration
+	QueueDelay      time.Duration
+	TxOutstanding   bool
+	LastAckProgress time.Time
+	RxProgress      bool
+	RetransRatio    float64
+}
+
 // HealthAction describes the action produced by evaluating LaneHealth at time now.
 type HealthAction struct {
 	SendPing     bool
@@ -275,6 +384,7 @@ type HealthAction struct {
 	State        LaneState
 	PrevState    LaneState
 	StateChanged bool
+	SoftReplace  bool
 	Reason       string
 }
 
@@ -301,6 +411,8 @@ type pendingPing struct {
 	seq      uint32
 	txMonoNs int64
 	sentAt   time.Time
+	timeout  time.Duration
+	deadline time.Time
 }
 
 // LaneHealth implements the demand-driven bidirectional health state machine
@@ -321,6 +433,7 @@ type LaneHealth struct {
 
 	asyncProbe, noProbes          bool
 	probeRequestedAt, probeWaitAt time.Time
+	probeDeadline                 time.Time
 	unackedTxSince, afterPingTx   time.Time
 	latePongs                     uint64
 	cachedP95                     float64
@@ -330,6 +443,7 @@ type LaneHealth struct {
 	pingSeq                       uint32
 	pendingPings                  [pendingPingHistoryCapacity]pendingPing
 	pendingHead                   int
+	tcpHint                       TCPProgressHint
 
 	rttVar    time.Duration
 	samples   uint64
@@ -375,6 +489,82 @@ func (h *LaneHealth) nextKeepaliveDelayLocked() time.Duration {
 	return cryptoRandDuration(h.cfg.IdleKeepaliveMin, h.cfg.IdleKeepaliveMax)
 }
 
+// UpdateTCPHint updates the latest outer TCP progress telemetry for this lane.
+func (h *LaneHealth) UpdateTCPHint(hint TCPProgressHint) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.tcpHint = hint
+}
+
+// EffectivePongTimeout returns the active Pong timeout at time now. When
+// HealthConfig.AdaptivePongTimeout is enabled and RTT/RTO samples exist, it
+// computes clamp(min, max, max(min, 3*BaseRTT + 4*BaseVar, 2*RTO) + min(1.5s, QueueDelay));
+// otherwise it falls back to HealthConfig.PongTimeout.
+func (h *LaneHealth) EffectivePongTimeout(now time.Time) time.Duration {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.effectivePongTimeoutLocked(now)
+}
+
+func (h *LaneHealth) effectivePongTimeoutLocked(_ time.Time) time.Duration {
+	fallback := h.cfg.PongTimeout
+	if fallback <= 0 {
+		fallback = DefaultPongTimeout
+	}
+	if !h.cfg.AdaptivePongTimeout {
+		return fallback
+	}
+	hasTCPSample := h.tcpHint.Valid && (h.tcpHint.SRTT > 0 || h.tcpHint.RTO > 0)
+	if !h.hasRTT && !hasTCPSample {
+		return fallback
+	}
+
+	minTO, maxTO := h.cfg.effectivePongTimeoutBounds()
+
+	var baseRTT, baseVar, rto, qDelay time.Duration
+	if h.hasRTT {
+		if h.ewmaRTT > baseRTT {
+			baseRTT = h.ewmaRTT
+		}
+		if h.rttVar > baseVar {
+			baseVar = h.rttVar
+		}
+	}
+	if h.tcpHint.Valid {
+		if h.tcpHint.SRTT > baseRTT {
+			baseRTT = h.tcpHint.SRTT
+		}
+		if h.tcpHint.RTTVar > baseVar {
+			baseVar = h.tcpHint.RTTVar
+		}
+		if h.tcpHint.RTO > 0 {
+			rto = h.tcpHint.RTO
+		}
+		if h.tcpHint.QueueDelay > 0 {
+			qDelay = h.tcpHint.QueueDelay
+			if qDelay > maxAdaptiveQueueDelayBoost {
+				qDelay = maxAdaptiveQueueDelayBoost
+			}
+		}
+	}
+
+	cand := minTO
+	if v := 3*baseRTT + 4*baseVar; v > cand {
+		cand = v
+	}
+	if v := 2 * rto; v > cand {
+		cand = v
+	}
+	cand += qDelay
+	if cand < minTO {
+		cand = minTO
+	}
+	if cand > maxTO {
+		cand = maxTO
+	}
+	return cand
+}
+
 func (h *LaneHealth) issuePingLocked(now time.Time) (uint32, int64) {
 	h.pingSeq++
 	if h.pingSeq == 0 {
@@ -382,20 +572,26 @@ func (h *LaneHealth) issuePingLocked(now time.Time) (uint32, int64) {
 	}
 	seq := h.pingSeq
 	monoNs := h.monoNsLocked(now)
+	timeout := h.effectivePongTimeoutLocked(now)
 	h.probeInFlight = true
 	h.probeRequestedAt = now
 	h.afterPingTx = time.Time{}
+	var sentAt, waitAt, deadline time.Time
 	if h.asyncProbe {
-		now = time.Time{}
 		monoNs = 0
 	} else {
+		sentAt = now
+		waitAt = now
+		deadline = now.Add(timeout)
 		h.pingsSent++
 	}
-	h.probeSentAt, h.probeWaitAt = now, now
+	h.probeSentAt, h.probeWaitAt, h.probeDeadline = sentAt, waitAt, deadline
 	h.pendingPings[h.pendingHead] = pendingPing{
 		seq:      seq,
 		txMonoNs: monoNs,
-		sentAt:   now,
+		sentAt:   sentAt,
+		timeout:  timeout,
+		deadline: deadline,
 	}
 	h.pendingHead = (h.pendingHead + 1) % pendingPingHistoryCapacity
 	return seq, monoNs
@@ -406,16 +602,46 @@ func (h *LaneHealth) startProbe(seq uint32, now time.Time) int64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	mono := h.monoNsLocked(now)
+	timeout := h.effectivePongTimeoutLocked(now)
 	h.probeSentAt = now
-	h.pendingPings[(h.pendingHead+len(h.pendingPings)-1)%len(h.pendingPings)] = pendingPing{seq, mono, now}
+	h.probeDeadline = time.Time{}
+	idx := (h.pendingHead + len(h.pendingPings) - 1) % len(h.pendingPings)
+	for i := range h.pendingPings {
+		if h.pendingPings[i].seq == seq {
+			idx = i
+			break
+		}
+	}
+	h.pendingPings[idx] = pendingPing{
+		seq:      seq,
+		txMonoNs: mono,
+		sentAt:   now,
+		timeout:  timeout,
+	}
 	h.pingsSent++
 	return mono
 }
 
 func (h *LaneHealth) waitForPong(now time.Time) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.probeWaitAt = now
-	h.mu.Unlock()
+	if !h.probeInFlight {
+		return
+	}
+	for i := range h.pendingPings {
+		if h.pendingPings[i].seq == h.pingSeq && h.pendingPings[i].seq != 0 {
+			timeout := h.pendingPings[i].timeout
+			if timeout <= 0 {
+				timeout = h.effectivePongTimeoutLocked(now)
+				h.pendingPings[i].timeout = timeout
+			}
+			deadline := now.Add(timeout)
+			h.pendingPings[i].deadline = deadline
+			h.probeDeadline = deadline
+			return
+		}
+	}
 }
 
 func (h *LaneHealth) recomputeBaselineStateLocked() LaneState {
@@ -444,7 +670,9 @@ func (h *LaneHealth) OnConnected(now time.Time) {
 	h.lastRTTAt = time.Time{}
 	h.probeInFlight = false
 	h.probeSentAt, h.probeWaitAt, h.probeRequestedAt = time.Time{}, time.Time{}, time.Time{}
+	h.probeDeadline = time.Time{}
 	h.unackedTxSince, h.afterPingTx = time.Time{}, time.Time{}
+	h.tcpHint = TCPProgressHint{}
 	h.cachedP95 = 0
 	h.missedPongs = 0
 	h.sojournDegraded = false
@@ -461,8 +689,10 @@ func (h *LaneHealth) OnDisconnected() {
 
 	h.state = LaneConnecting
 	h.probeSentAt, h.probeWaitAt, h.probeRequestedAt = time.Time{}, time.Time{}, time.Time{}
+	h.probeDeadline = time.Time{}
 	h.probeInFlight = false
 	h.unackedTxSince, h.afterPingTx = time.Time{}, time.Time{}
+	h.tcpHint = TCPProgressHint{}
 	h.cachedP95 = 0
 	h.missedPongs = 0
 	h.sojournDegraded = false
@@ -516,7 +746,8 @@ func (h *LaneHealth) OnPong(seq uint32, echoMonoNs int64, now time.Time) (rtt ti
 	// Consume matched ping entry so replayed pongs cannot corrupt RTT.
 	h.pendingPings[matchedIdx] = pendingPing{}
 
-	if !h.probeInFlight || seq != h.pingSeq || (!h.probeWaitAt.IsZero() && now.Sub(h.probeWaitAt) >= h.cfg.PongTimeout) {
+	expired := !sent.deadline.IsZero() && !now.Before(sent.deadline)
+	if !h.probeInFlight || seq != h.pingSeq || expired {
 		h.latePongs++
 		return 0, false
 	}
@@ -542,6 +773,7 @@ func (h *LaneHealth) OnPong(seq uint32, echoMonoNs int64, now time.Time) (rtt ti
 	h.lastRTTAt = now
 	h.missedPongs = 0
 	h.probeInFlight = false
+	h.probeDeadline = time.Time{}
 	h.nextKeepaliveAt = now.Add(h.nextKeepaliveDelayLocked())
 	if h.state != LaneConnecting && h.state != LaneBlackholed {
 		h.state = h.recomputeBaselineStateLocked()
@@ -604,12 +836,78 @@ func (h *LaneHealth) Evaluate(now time.Time) HealthAction {
 
 	// 1. Check in-flight directed CtrlPing timeout.
 	//    Once probeInFlight is true, ONLY a matching OnPong(seq, ...) clears it;
-	//    unsolicited peer RX cannot prove forward-path reachability during a 1-way TX blackhole.
+	//    unsolicited peer RX (or TCP RxProgress alone) cannot prove forward-path
+	//    reachability during a 1-way TX blackhole.
 	if h.probeInFlight {
-		if !h.probeWaitAt.IsZero() && now.Sub(h.probeWaitAt) >= h.cfg.PongTimeout {
+		if !h.probeDeadline.IsZero() && !now.Before(h.probeDeadline) {
 			h.missedPongs++
+
+			if h.tcpHint.Valid {
+				noProgTO := h.cfg.EffectiveNoProgressTimeout()
+				txAdvancing := !h.tcpHint.LastAckProgress.IsZero() && now.Sub(h.tcpHint.LastAckProgress) < noProgTO
+				progRef := h.tcpHint.LastAckProgress
+				if progRef.IsZero() {
+					progRef = h.unackedTxSince
+					if progRef.IsZero() {
+						progRef = h.connectedAt
+					}
+				}
+				txStalledHard := h.tcpHint.TxOutstanding && !progRef.IsZero() && now.Sub(progRef) >= noProgTO
+
+				if txAdvancing {
+					// Outer TCP forward ACK progress is advancing despite delayed Pong:
+					// never false-kill LaneBlackholed; keep LaneDegraded and request
+					// Soft-Replace MBB on repeated timeouts while continuing to probe.
+					h.state = LaneDegraded
+					seq, monoNs := h.issuePingLocked(now)
+					softReplace := h.missedPongs >= h.cfg.MaxMissedPongs
+					reason := "pong_timeout_retry"
+					if softReplace {
+						reason = "pong_timeout_tcp_progress_soft_replace"
+					}
+					return HealthAction{
+						SendPing:     true,
+						PingSeq:      seq,
+						PingMonoNs:   monoNs,
+						State:        LaneDegraded,
+						PrevState:    prev,
+						StateChanged: prev != LaneDegraded,
+						SoftReplace:  softReplace,
+						Reason:       reason,
+					}
+				}
+
+				// No forward TCP ACK progress: confirm true blackhole if TxOutstanding
+				// has stalled >= NoProgressTimeout OR MaxMissedPongs has been reached.
+				if txStalledHard || h.missedPongs >= h.cfg.MaxMissedPongs {
+					h.probeInFlight = false
+					h.probeDeadline = time.Time{}
+					h.state = LaneBlackholed
+					h.blackholeCount++
+					return HealthAction{
+						State:        LaneBlackholed,
+						PrevState:    prev,
+						StateChanged: prev != LaneBlackholed,
+						Reason:       "pong_timeout_blackholed",
+					}
+				}
+
+				h.state = LaneDegraded
+				seq, monoNs := h.issuePingLocked(now)
+				return HealthAction{
+					SendPing:     true,
+					PingSeq:      seq,
+					PingMonoNs:   monoNs,
+					State:        LaneDegraded,
+					PrevState:    prev,
+					StateChanged: prev != LaneDegraded,
+					Reason:       "pong_timeout_retry",
+				}
+			}
+
 			if h.missedPongs >= h.cfg.MaxMissedPongs {
 				h.probeInFlight = false
+				h.probeDeadline = time.Time{}
 				h.state = LaneBlackholed
 				h.blackholeCount++
 				return HealthAction{
@@ -634,7 +932,7 @@ func (h *LaneHealth) Evaluate(now time.Time) HealthAction {
 			}
 		}
 
-		// Still waiting for in-flight Pong within PongTimeout.
+		// Still waiting for in-flight Pong within per-ping deadline.
 		h.state = h.recomputeBaselineStateLocked()
 		return HealthAction{
 			State:        h.state,
