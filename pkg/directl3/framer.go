@@ -17,6 +17,7 @@ const (
 	CtrlLaneInit  uint8 = 0x01 // [0x01][laneID:1B][totalLanes:1B][sessionID:8B][peerIDLen:1B][peerID][tokenHMAC:32B]
 	CtrlKeepalive uint8 = 0x02 // [0x02][unixMilli:8B]
 	CtrlDrain     uint8 = 0x03 // [0x03][laneID:1B]
+	CtrlPathState uint8 = 0x07
 	CtrlDormant   uint8 = 0x06 // [0x06][dormantFlag:1B][modeLen:1B][mode...]
 
 	// CtrlLaneInitMACLabel domain-separates the per-lane CtrlLaneInit HMAC.
@@ -330,4 +331,50 @@ func (r *ReplayCache) pruneLocked(now time.Time) {
 		r.order = r.order[:rem]
 		r.head = 0
 	}
+}
+
+const (
+	PathCAP    uint8 = 0x04
+	PathCAPAck uint8 = 0x06
+	PathSet    uint8 = 0x01
+	PathAck    uint8 = 0x02
+)
+
+type CtrlPathStateMsg struct {
+	Flags, PathID uint8
+	Value         uint32
+}
+
+func (m CtrlPathStateMsg) valid(fromClient bool) bool {
+	if m.PathID > 4 {
+		return false
+	}
+	switch m.Flags {
+	case PathCAP:
+		return fromClient && m.PathID == 0
+	case PathCAPAck:
+		return !fromClient
+	case PathSet, PathAck:
+		return (m.Flags == PathSet) == fromClient && m.PathID != 0 && m.Value != 0
+	}
+	return false
+}
+
+var errInvalidPathFrame = errors.New("invalid CtrlPathState")
+
+func EncodeCtrlPathState(m CtrlPathStateMsg) ([]byte, error) {
+	if !m.valid(m.Flags == PathCAP || m.Flags == PathSet) {
+		return nil, errInvalidPathFrame
+	}
+	return binary.BigEndian.AppendUint32([]byte{CtrlPathState, m.Flags, m.PathID}, m.Value), nil
+}
+func DecodeCtrlPathState(p []byte, fromClient bool) (CtrlPathStateMsg, error) {
+	if len(p) != 7 || p[0] != CtrlPathState {
+		return CtrlPathStateMsg{}, errInvalidPathFrame
+	}
+	m := CtrlPathStateMsg{p[1], p[2], binary.BigEndian.Uint32(p[3:])}
+	if !m.valid(fromClient) {
+		return CtrlPathStateMsg{}, errInvalidPathFrame
+	}
+	return m, nil
 }

@@ -35,18 +35,18 @@ const (
 	//   3 symbols with popcount=3 ('1', '2', '4')
 	// Mean popcount = 2.0625 bits/byte; strict worst-case max = 3.0 bits/byte.
 	// 100% printable ASCII 0x20..0x7e for deterministic low-entropy wire framing.
-	lowEntropyAlphabet     = " @!\"$(0ABDHP`124"
-	leClientPlainBytes     = 72  // 8B shortID + 8B ts_masked + 8B rand8 + 32B cliPub + 16B mac
-	leClientWireBytes      = 144 // 2x printable ASCII wire bytes
-	leHeaderSplitChunk     = 16  // initial micro-split chunk (>= 8 printable ASCII bytes)
-	leServerPlainBytes     = 48  // 32B srvPub + 16B confirmTag
-	leServerWireBytes      = 96  // 2x printable ASCII wire bytes
-	leAuthTimeWindowSec    = 60
-	leReplayCacheTTL       = 120 * time.Second
-	leReplayCacheMax       = 65536
-	leMaxChunkPlain        = 16300
-	leFlagFinal       byte = 0x00
-	leFlagMore        byte = 0x01
+	lowEntropyAlphabet       = " @!\"$(0ABDHP`124"
+	leClientPlainBytes       = 72  // 8B shortID + 8B ts_masked + 8B rand8 + 32B cliPub + 16B mac
+	leClientWireBytes        = 144 // 2x printable ASCII wire bytes
+	leHeaderSplitChunk       = 16  // initial micro-split chunk (>= 8 printable ASCII bytes)
+	leServerPlainBytes       = 48  // 32B srvPub + 16B confirmTag
+	leServerWireBytes        = 96  // 2x printable ASCII wire bytes
+	leAuthTimeWindowSec      = 60
+	leReplayCacheTTL         = 120 * time.Second
+	leReplayCacheMax         = 65536
+	leMaxChunkPlain          = 16300
+	leFlagFinal         byte = 0x00
+	leFlagMore          byte = 0x01
 
 	// DefaultLowEntropySplitDelay is the default micro-split pause between the initial
 	// 16-byte printable ASCII header chunk and the remaining 128-byte handshake body.
@@ -172,7 +172,12 @@ func (s *LowEntropyServer) Close() error {
 
 // Handshake authenticates a low-entropy client connection. Any invalid, expired,
 // revoked, or replayed probe is silently closed without sending any response bytes.
-func (s *LowEntropyServer) Handshake(ctx context.Context, rawConn net.Conn) (FrameConn, error) {
+func (s *LowEntropyServer) Handshake(ctx context.Context, rawConn net.Conn) (result FrameConn, failure error) {
+	defer func() {
+		if errors.Is(failure, ErrProbeRejected) {
+			failure = &directl3.StageError{Stage: directl3.StagePreAuth, Err: failure}
+		}
+	}()
 	if s.closed.Load() {
 		_ = rawConn.Close()
 		return nil, net.ErrClosed
@@ -424,7 +429,7 @@ func (c *LowEntropyClient) Dial(ctx context.Context, target EntryTarget) (FrameC
 	fc, err := c.handshakeOverConn(ctx, rawConn)
 	if err != nil {
 		_ = rawConn.Close()
-		return nil, err
+		return nil, &directl3.StageError{Stage: directl3.StagePeerAuth, Err: err}
 	}
 	_ = rawConn.SetDeadline(time.Time{})
 	return fc, nil
@@ -734,6 +739,9 @@ func (c *lowEntropyFrameConn) ReadBlock() ([]byte, error) {
 	copy(buf, chunk)
 	for {
 		flag, next, err := c.readChunkLocked()
+		if err == io.EOF {
+			return nil, io.ErrUnexpectedEOF
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -767,6 +775,9 @@ func (c *lowEntropyFrameConn) readChunkLocked() (byte, []byte, error) {
 		c.rxWire = c.rxWire[:ctLen]
 	}
 	if _, err := io.ReadFull(c.br, c.rxWire); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return 0, nil, err
 	}
 

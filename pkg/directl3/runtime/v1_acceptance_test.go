@@ -951,10 +951,17 @@ func TestV1_03_OneWayBlackholeAndNoFalseKill(t *testing.T) {
 		tracker := newLaneFaultTracker()
 		var rerouteAt atomic.Int64
 		var blackholeStart atomic.Int64
-		var blackholedLane atomic.Int32
+		var blackholedLane, baselineTX, baselineRX atomic.Int32
 		blackholedLane.Store(-1)
 
 		tracker.onBlock = func(laneID int, dir string, block []byte) {
+			if blackholeStart.Load() == 0 && bytes.Contains(block, []byte("BH-PROBE-FLOW")) {
+				if dir == "tx" {
+					baselineTX.Store(int32(laneID))
+				} else {
+					baselineRX.Store(int32(laneID))
+				}
+			}
 			if dir != "tx" {
 				return
 			}
@@ -989,14 +996,9 @@ func TestV1_03_OneWayBlackholeAndNoFalseKill(t *testing.T) {
 			return cliRT.Engine.ActiveLaneCount() == 5 && srvRT.Engine.ActiveLaneCount() == 5
 		})
 
-		// Pick a deterministic bulk flow (>180B) and identify its exact pinned bulk lane.
+		// Observe the actual coherent TCP binding on the wire.
 		basePayload := append([]byte("BH-PROBE-FLOW-"), bytes.Repeat([]byte{'X'}, 600)...)
 		probePkt := buildIPv4TCP(peerIP, srvIP, 42001, 443, 1, 1, directl3.TCPFlagACK, 0, basePayload)
-		pinnedLane := directl3.SelectBulkLane(directl3.ParseAndClassify(probePkt).FlowHash, 5)
-		if pinnedLane < 1 || pinnedLane > 4 {
-			t.Fatalf("invalid pinned bulk lane %d", pinnedLane)
-		}
-
 		// Verify baseline echo succeeds before blackhole injection.
 		if err := cliTun.Inject(probePkt); err != nil {
 			t.Fatal(err)
@@ -1006,6 +1008,18 @@ func TestV1_03_OneWayBlackholeAndNoFalseKill(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("baseline echo failed before blackhole")
 		}
+
+		// Both sides probe unacknowledged writes. Let the Exit confirm its
+		// baseline echo first, or its timer can close the connection before
+		// the client detector under test. The initial Pong is #1 on each lane.
+		pinnedLane := int(baselineRX.Load())
+		if pinnedLane < 1 || pinnedLane > 4 || baselineTX.Load() < 1 {
+			t.Fatalf("missing baseline Bulk traffic tx=%d rx=%d", baselineTX.Load(), pinnedLane)
+		}
+		waitFor(t, 5*time.Second, "baseline writes confirmed in both directions", func() bool {
+			return srvRT.Engine.Snapshot().Peers[0].Lanes[pinnedLane].PongsReceived >= 2 &&
+				cliRT.Engine.Snapshot().Lanes[baselineTX.Load()].PongsReceived >= 2
+		})
 
 		// Inject 100% 1-way blackhole on pinnedLane's TCP connection!
 		t0 := time.Now()
@@ -1037,7 +1051,7 @@ func TestV1_03_OneWayBlackholeAndNoFalseKill(t *testing.T) {
 		// Monitor detection & first post-blackhole app echo response (seq >= 101).
 		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
-			if tDetect == 0 && cliRT.Engine.Snapshot().BlackholeDetections > 0 {
+			if tDetect == 0 && cliRT.Engine.Snapshot().Lanes[pinnedLane].BlackholeCount > 0 {
 				tDetect = time.Since(t0)
 			}
 			select {
@@ -1046,7 +1060,7 @@ func TestV1_03_OneWayBlackholeAndNoFalseKill(t *testing.T) {
 					seq := binary.BigEndian.Uint32(pkt[24:28])
 					if seq >= 101 && tFirstResp == 0 {
 						tFirstResp = time.Since(t0)
-						if tDetect == 0 && cliRT.Engine.Snapshot().BlackholeDetections > 0 {
+						if tDetect == 0 && cliRT.Engine.Snapshot().Lanes[pinnedLane].BlackholeCount > 0 {
 							tDetect = tFirstResp
 						}
 					}
@@ -1121,6 +1135,12 @@ func TestV1_03_OneWayBlackholeAndNoFalseKill(t *testing.T) {
 		defer func() { srvCancel(); <-srvDone }()
 
 		tracker := newLaneFaultTracker()
+		var downloadLane atomic.Int32
+		tracker.onBlock = func(id int, dir string, block []byte) {
+			if dir == "rx" && bytes.Contains(block, []byte("DL-PROBE")) {
+				downloadLane.Store(int32(id))
+			}
+		}
 		cliCfg := baseClientConfig(directl3.TransportLowEntropy, ln.Addr().String(), "peer-neg", peerKG.TokenHex, peerKG.ShortIDHex, "")
 		cliCfg.Lanes = 5
 		cliCfg.TFC.Profile = directl3.TFCProfilePerf
@@ -1152,8 +1172,7 @@ func TestV1_03_OneWayBlackholeAndNoFalseKill(t *testing.T) {
 
 		// Negative Control (a): Sustained Asymmetric Download
 		// Server blasts continuous 1100B bulk packets down pinned bulk lane L;
-		// Client ONLY replies with 40B pure TCP ACKs (which route strictly on Lane 0!).
-		// Lane L on server gets ZERO data RX, yet directed CtrlPing->CtrlPong on Lane L keeps it Healthy!
+		// Only small ACKs travel back. They cannot acknowledge server writes.
 		stopClientACK := make(chan struct{})
 		var cliDlRecv atomic.Int64
 		go func() {
@@ -1165,13 +1184,13 @@ func TestV1_03_OneWayBlackholeAndNoFalseKill(t *testing.T) {
 					cliDlRecv.Add(1)
 					if len(pkt) >= 28 {
 						ack := buildIPv4TCP(peerIP, srvIP, 50001, 443, 1, binary.BigEndian.Uint32(pkt[24:28])+1, directl3.TCPFlagACK, 0, nil)
-						_ = cliTun.Inject(ack) // 40B -> strictly Lane 0!
+						_ = cliTun.Inject(ack)
 					}
 				}
 			}
 		}()
 
-		dlPayload := bytes.Repeat([]byte{'D'}, 1100)
+		dlPayload := append([]byte("DL-PROBE"), bytes.Repeat([]byte{'D'}, 1092)...)
 		dlEnd := time.Now().Add(2200 * time.Millisecond) // > 6x TxSilenceProbe (350ms)!
 		var dlSeq uint32
 		for time.Now().Before(dlEnd) {
@@ -1183,14 +1202,17 @@ func TestV1_03_OneWayBlackholeAndNoFalseKill(t *testing.T) {
 		close(stopClientACK)
 
 		// Verify directed pings & pongs happened on the active bulk download lane with 0 blackholes!
-		dlLane := directl3.SelectBulkLane(directl3.ParseAndClassify(buildIPv4TCP(srvIP, peerIP, 443, 50001, 1, 1, directl3.TCPFlagACK, 0, dlPayload)).FlowHash, 5)
+		dlLane := int(downloadLane.Load())
+		if dlLane < 1 || cliDlRecv.Load() == 0 {
+			t.Fatal("missing download on Bulk")
+		}
 		srvSnapA := srvRT.Engine.Snapshot()
 		cliSnapA := cliRT.Engine.Snapshot()
 		if srvSnapA.BlackholeDetections != 0 || cliSnapA.BlackholeDetections != 0 || cliSnapA.LaneReconnects != 0 {
 			t.Fatalf("Negative Control (a) Asymmetric Download false kill! srv_bh=%d cli_bh=%d reconnects=%d",
 				srvSnapA.BlackholeDetections, cliSnapA.BlackholeDetections, cliSnapA.LaneReconnects)
 		}
-		if len(srvSnapA.Peers) == 0 || srvSnapA.Peers[0].Lanes[dlLane].PongsReceived == 0 {
+		if len(srvSnapA.Peers) == 0 || srvSnapA.Peers[0].Lanes[dlLane].PongsReceived < 2 {
 			t.Fatalf("Negative Control (a) expected directed CtrlPing/CtrlPong on download lane %d, got %+v", dlLane, srvSnapA.Peers[0].Lanes[dlLane])
 		}
 
@@ -1277,6 +1299,12 @@ func TestV1_03_OneWayBlackholeAndNoFalseKill(t *testing.T) {
 		}()
 
 		tracker := newLaneFaultTracker()
+		var observed atomic.Int32
+		tracker.onBlock = func(id int, dir string, b []byte) {
+			if dir == "tx" && bytes.Contains(b, []byte("CBR-PROBE")) {
+				observed.Store(int32(id))
+			}
+		}
 		cliCfg := baseClientConfig(directl3.TransportLowEntropy, ln.Addr().String(), "peer-cbr-bh", peerKG.TokenHex, peerKG.ShortIDHex, "")
 		cliCfg.Lanes = 3
 		cliCfg.TFC = cbrTFC
@@ -1300,8 +1328,13 @@ func TestV1_03_OneWayBlackholeAndNoFalseKill(t *testing.T) {
 			return cliRT.Engine.ActiveLaneCount() == 3 && srvRT.Engine.ActiveLaneCount() == 3
 		})
 
-		pktSample := buildIPv4TCP(peerIP, srvIP, 44441, 443, 1, 1, directl3.TCPFlagACK, 0, bytes.Repeat([]byte{'Z'}, 600))
-		pinnedLane := directl3.SelectBulkLane(directl3.ParseAndClassify(pktSample).FlowHash, 3)
+		pktSample := buildIPv4TCP(peerIP, srvIP, 44441, 443, 1, 1, directl3.TCPFlagACK, 0, append([]byte("CBR-PROBE"), bytes.Repeat([]byte{'Z'}, 600)...))
+		if err := cliTun.Inject(pktSample); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, time.Second, "observe CBR Bulk binding", func() bool { return observed.Load() > 0 })
+		pinnedLane := int(observed.Load())
+		chaff := srvRT.Engine.Snapshot().TFCChaffBytes
 
 		// Inject 1-way C->S blackhole on pinnedLane while S->C CBR chaff keeps arriving every ~20ms!
 		if !tracker.setLaneBlackhole(pinnedLane, true) {
@@ -1326,7 +1359,7 @@ func TestV1_03_OneWayBlackholeAndNoFalseKill(t *testing.T) {
 		}()
 
 		waitFor(t, 4*time.Second, "active-TX blackhole detected despite continuous server CBR chaff", func() bool {
-			return cliRT.Engine.Snapshot().BlackholeDetections >= 1
+			return cliRT.Engine.Snapshot().Lanes[pinnedLane].BlackholeCount >= 1 && srvRT.Engine.Snapshot().TFCChaffBytes > chaff
 		})
 		close(stopSend)
 		t.Logf("TestV1_03 Part C PASS: 1-way blackhole on CBR lane=%d detected in %v despite continuous server chaff (srv_chaff_bytes=%d)",

@@ -297,6 +297,7 @@ func (sn TFCStatsSnapshot) ExpansionRatio() float64 {
 
 // TFCItem represents a single logical item handed to TFCPacker or TFCShaper.
 type TFCItem struct {
+	Epoch     PacketEpoch
 	SubType   uint8  // SubIPComplete, SubControl, or SubDualIP
 	DedupID   uint16 // Used when SubType == SubDualIP
 	Data      []byte // Raw IP packet or control payload
@@ -489,12 +490,23 @@ func (p *TFCPacker) packPerf(items []TFCItem) ([][]byte, error) {
 	return out, nil
 }
 
-func (p *TFCPacker) packQuantized(items []TFCItem) ([][]byte, error) {
-	packCap := p.cfg.FixedBlockSize
-	if p.cfg.Profile == TFCProfileStealthBucket {
-		packCap = p.cfg.Buckets[len(p.cfg.Buckets)-1]
+func (c TFCConfig) packCap() int {
+	switch c.Profile {
+	case TFCProfilePerf:
+		return MaxPayloadSize
+	case TFCProfileStealthBucket:
+		return c.Buckets[len(c.Buckets)-1]
+	default:
+		return c.FixedBlockSize
 	}
+}
 
+func canDualSend(profile string, packCap, pktLen int) bool {
+	return profile != TransportConnectIP && SubEntryHeaderLen+2+pktLen <= packCap
+}
+
+func (p *TFCPacker) packQuantized(items []TFCItem) ([][]byte, error) {
+	packCap := p.cfg.packCap()
 	var blocks [][]byte
 	work := make([]byte, packCap)
 	pos := 0
@@ -577,14 +589,18 @@ func (p *TFCPacker) packQuantized(items []TFCItem) ([][]byte, error) {
 			p.stats.PayloadBytes.Add(uint64(chunk))
 			p.stats.HeaderBytes.Add(SubEntryHeaderLen)
 			off += chunk
-
-			if off < len(data) || pos == packCap {
+			// A continuation must be drainable on its original socket without
+			// carrying any new packet, even when the last fragment is tiny.
+			if subType == SubIPFragEnd || off < len(data) || pos == packCap {
 				flush()
 			}
 		}
 	}
 
-	for _, item := range items {
+	for i, item := range items {
+		if i > 0 && item.Epoch != items[i-1].Epoch {
+			flush()
+		}
 		if len(item.Data) == 0 {
 			return nil, errors.New("tfc item has empty data")
 		}
@@ -902,14 +918,42 @@ func (r *FragReassembler) UnpackBlock(block []byte) ([]DecodedItem, int, error) 
 	return decoded, chaffBytes, nil
 }
 
+type queuedItem struct {
+	original outboundPacket
+	TFCItem
+	owner      *payloadQueue
+	enqueuedAt time.Time
+}
+
+func (item queuedItem) sameBatch(other queuedItem) bool {
+	return item.owner == other.owner && item.Epoch == other.Epoch
+}
+
+func (item queuedItem) release() {
+	if item.owner != nil {
+		item.owner.finish(item.original.ticket, len(item.Data))
+	}
+}
+
+func (s *TFCShaper) discardQueued() {
+	for {
+		select {
+		case item := <-s.inCh:
+			item.release()
+		default:
+			return
+		}
+	}
+}
+
 // TFCShaper runs an asynchronous per-lane TFC shaping loop supporting all 3
 // profiles ("perf", "stealth-bucket", "tfc-cbr"), active-burst WTF-PAD adaptive
 // gap chaff (suppressed when Dormant), and slow-stepping piecewise-constant CBR.
 type TFCShaper struct {
 	cfg    TFCConfig
 	packer *TFCPacker
-	emit   func(block []byte) error
-	inCh   chan TFCItem
+	emit   func(shapedBlock) error
+	inCh   chan queuedItem
 
 	dormant             atomic.Bool
 	currentCBRRate      atomic.Int64
@@ -922,6 +966,10 @@ func NewTFCShaper(cfg TFCConfig, emit func(block []byte) error) (*TFCShaper, err
 	if emit == nil {
 		return nil, errors.New("tfc shaper requires non-nil emit callback")
 	}
+	return newShaper(cfg, func(b shapedBlock) error { return emit(b.data) })
+}
+
+func newShaper(cfg TFCConfig, emit func(shapedBlock) error) (*TFCShaper, error) {
 	if err := cfg.NormalizeAndValidate(); err != nil {
 		return nil, err
 	}
@@ -933,7 +981,7 @@ func NewTFCShaper(cfg TFCConfig, emit func(block []byte) error) (*TFCShaper, err
 		cfg:    cfg,
 		packer: packer,
 		emit:   emit,
-		inCh:   make(chan TFCItem, cfg.QueueCap),
+		inCh:   make(chan queuedItem, cfg.QueueCap),
 	}
 	if cfg.Profile == TFCProfileCBR {
 		s.currentCBRRate.Store(int64(cfg.CBRRatesBytesPerSec[cfg.CBRInitialRateIndex]))
@@ -956,7 +1004,7 @@ func (s *TFCShaper) IsDormant() bool {
 // Returns false if the bounded queue is full.
 func (s *TFCShaper) Enqueue(item TFCItem) bool {
 	select {
-	case s.inCh <- item:
+	case s.inCh <- queuedItem{TFCItem: item}:
 		s.enqueuedDemandBytes.Add(uint64(itemWireApprox(item)))
 		return true
 	default:
@@ -966,11 +1014,15 @@ func (s *TFCShaper) Enqueue(item TFCItem) bool {
 
 // EnqueueBlocking enqueues item or returns ctx.Err() if canceled while waiting.
 func (s *TFCShaper) EnqueueBlocking(ctx context.Context, item TFCItem) error {
+	return s.enqueue(ctx, queuedItem{TFCItem: item})
+}
+
+func (s *TFCShaper) enqueue(ctx context.Context, item queuedItem) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case s.inCh <- item:
-		s.enqueuedDemandBytes.Add(uint64(itemWireApprox(item)))
+		s.enqueuedDemandBytes.Add(uint64(itemWireApprox(item.TFCItem)))
 		return nil
 	}
 }
@@ -1009,13 +1061,82 @@ func (s *TFCShaper) Run(ctx context.Context) error {
 	}
 }
 
+// Keep metadata paired with the bytes, including while waiting for a CBR tick.
+type shapedBlock struct {
+	data         []byte
+	owner        *payloadQueue
+	starts       []time.Time
+	epoch        PacketEpoch
+	items        []queuedItem
+	open         bool
+	continuation bool
+	probeSeq     uint32
+}
+
+func (b shapedBlock) release() {
+	for i, item := range b.items {
+		if !b.open || i != len(b.items)-1 {
+			item.release()
+		}
+	}
+}
+
+func (p outboundPacket) queued() queuedItem {
+	return queuedItem{original: p, owner: p.owner, enqueuedAt: p.enqueuedAt, TFCItem: TFCItem{Epoch: p.epoch, SubType: p.subType, DedupID: p.dedupID, Data: p.data, Immediate: p.immediate}}
+}
+
+func (s *TFCShaper) pack(batch []queuedItem) ([]shapedBlock, error) {
+	var out []shapedBlock
+	original := batch
+	for len(batch) > 0 {
+		n := 1
+		for n < len(batch) && batch[n].sameBatch(batch[0]) {
+			n++
+		}
+		items := batch[:n]
+		batch = batch[n:]
+		var small [4]TFCItem
+		inputs := small[:0]
+		for _, item := range items {
+			inputs = append(inputs, item.TFCItem)
+		}
+		blocks, err := s.packer.PackBatch(inputs)
+		if err != nil {
+			for _, item := range original {
+				item.release()
+			}
+			return nil, err
+		}
+		for _, data := range blocks {
+			b := shapedBlock{data: data, owner: items[0].owner, epoch: items[0].Epoch}
+			for p := data; len(p) > 0 && p[0] != SubChaffEnd; p = p[SubEntryHeaderLen+int(binary.BigEndian.Uint16(p[1:3])):] {
+				typ := p[0]
+				if typ == SubControl {
+					items = items[1:]
+					continue
+				}
+				b.items = append(b.items, items[0])
+				b.open = typ == SubIPFragStart || typ == SubIPFragCont
+				if typ != SubIPFragCont && typ != SubIPFragEnd {
+					b.starts = append(b.starts, items[0].enqueuedAt)
+				}
+				if !b.open {
+					items = items[1:]
+				}
+			}
+			out = append(out, b)
+		}
+	}
+	return out, nil
+}
+
 func (s *TFCShaper) runPerf(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case item := <-s.inCh:
-			blocks, err := s.packer.PackBatch([]TFCItem{item})
+			blocks, err := s.pack([]queuedItem{item})
 			if err != nil {
 				return err
 			}
@@ -1068,101 +1189,126 @@ func (s *TFCShaper) runStealthBucket(ctx context.Context) error {
 	stopAgg()
 	defer stopAgg()
 
+	// Preserve FIFO across a boundary without sharing the previous
+	// epoch's aggregation timer or block budget.
+	var carry *queuedItem
+	defer func() {
+		if carry != nil {
+			carry.release()
+		}
+	}()
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		var first queuedItem
+		if carry != nil {
+			first, carry = *carry, nil
+		} else {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
 
-		case <-gapCh:
-			if len(s.inCh) > 0 {
-				// Real traffic is already queued; skip gap chaff and yield immediately.
-				stopGap()
-				continue
-			}
-			if s.IsDormant() || s.cfg.DisableGapChaff || pendingGap <= 0 {
-				stopGap()
-				continue
-			}
-			blk := s.packer.MakeChaffBlock(s.packer.RandomBucketSize())
-			if err := s.emit(blk); err != nil {
-				return err
-			}
-			pendingGap--
-			if pendingGap > 0 {
-				armGap(cryptoRandDuration(s.cfg.GapChaffMinDelay, s.cfg.GapChaffMaxDelay))
-			} else {
-				gapCh = nil
-			}
-
-		case first := <-s.inCh:
-			// Real traffic arriving supersedes any pending gap chaff.
-			stopGap()
-
-			batch := []TFCItem{first}
-			approx := itemWireApprox(first)
-			hasControl := first.SubType == SubControl
-			isImmediate := first.Immediate || hasControl
-
-			if isImmediate {
-				// Zero-wait immediate flush for handshake/coherent/express/control traffic:
-				// non-blockingly drain any items ALREADY queued (e.g. 2-seg ClientHello or
-				// multi-packet ServerHello+Cert) up to packCap, then PackBatch & emit now.
-			immediateDrain:
-				for approx < packCap {
-					select {
-					case next := <-s.inCh:
-						batch = append(batch, next)
-						approx += itemWireApprox(next)
-						if next.SubType == SubControl {
-							hasControl = true
-						}
-					default:
-						break immediateDrain
-					}
+			case <-gapCh:
+				if len(s.inCh) > 0 {
+					// Real traffic is already queued; skip gap chaff and yield immediately.
+					stopGap()
+					continue
 				}
-			} else if approx < packCap && s.cfg.AggWindow > 0 {
-				// Short aggregation window (default 3ms) for bulk non-immediate traffic until block fills.
-				stopAgg()
-				aggTimer.Reset(s.cfg.AggWindow)
-			aggLoop:
-				for approx < packCap {
-					select {
-					case <-ctx.Done():
-						stopAgg()
-						return ctx.Err()
-					case <-aggTimer.C:
-						break aggLoop
-					case next := <-s.inCh:
-						batch = append(batch, next)
-						approx += itemWireApprox(next)
-						if next.Immediate || next.SubType == SubControl {
-							if next.SubType == SubControl {
-								hasControl = true
-							}
-							break aggLoop
-						}
-					}
+				if s.IsDormant() || s.cfg.DisableGapChaff || pendingGap <= 0 {
+					stopGap()
+					continue
 				}
-				stopAgg()
-			}
-
-			blocks, err := s.packer.PackBatch(batch)
-			if err != nil {
-				return err
-			}
-			for _, blk := range blocks {
+				blk := shapedBlock{data: s.packer.MakeChaffBlock(s.packer.RandomBucketSize())}
 				if err := s.emit(blk); err != nil {
 					return err
 				}
-			}
-
-			// Active-burst WTF-PAD adaptive gap chaff: schedule 1-3 random bucket chaff
-			// blocks 15-120ms after a data burst turnaround (strictly disabled when Dormant).
-			if !s.IsDormant() && !s.cfg.DisableGapChaff && !hasControl && len(s.inCh) == 0 {
-				pendingGap = int(cryptoRandInt64(int64(s.cfg.GapChaffMinBlocks), int64(s.cfg.GapChaffMaxBlocks)))
+				pendingGap--
 				if pendingGap > 0 {
 					armGap(cryptoRandDuration(s.cfg.GapChaffMinDelay, s.cfg.GapChaffMaxDelay))
+				} else {
+					gapCh = nil
 				}
+
+				continue
+			case first = <-s.inCh:
+			}
+		}
+		// Real traffic arriving supersedes any pending gap chaff.
+		stopGap()
+
+		batch := []queuedItem{first}
+		approx := itemWireApprox(first.TFCItem)
+		hasControl := first.SubType == SubControl
+		isImmediate := first.Immediate || hasControl
+
+		if isImmediate {
+			// Zero-wait immediate flush for handshake/coherent/express/control traffic:
+			// non-blockingly drain any items ALREADY queued (e.g. 2-seg ClientHello or
+			// multi-packet ServerHello+Cert) up to packCap, then PackBatch & emit now.
+		immediateDrain:
+			for approx < packCap {
+				select {
+				case next := <-s.inCh:
+					if !first.sameBatch(next) {
+						carry = new(next)
+						break immediateDrain
+					}
+					batch = append(batch, next)
+					approx += itemWireApprox(next.TFCItem)
+					if next.SubType == SubControl {
+						hasControl = true
+					}
+				default:
+					break immediateDrain
+				}
+			}
+		} else if approx < packCap && s.cfg.AggWindow > 0 {
+			// Short aggregation window (default 3ms) for bulk non-immediate traffic until block fills.
+			stopAgg()
+			aggTimer.Reset(s.cfg.AggWindow)
+		aggLoop:
+			for approx < packCap {
+				select {
+				case <-ctx.Done():
+					stopAgg()
+					for _, item := range batch {
+						item.release()
+					}
+					return ctx.Err()
+				case <-aggTimer.C:
+					break aggLoop
+				case next := <-s.inCh:
+					if !first.sameBatch(next) {
+						carry = new(next)
+						break aggLoop
+					}
+					batch = append(batch, next)
+					approx += itemWireApprox(next.TFCItem)
+					if next.Immediate || next.SubType == SubControl {
+						if next.SubType == SubControl {
+							hasControl = true
+						}
+						break aggLoop
+					}
+				}
+			}
+			stopAgg()
+		}
+
+		blocks, err := s.pack(batch)
+		if err != nil {
+			return err
+		}
+		for _, blk := range blocks {
+			if err := s.emit(blk); err != nil {
+				return err
+			}
+		}
+
+		// Active-burst WTF-PAD adaptive gap chaff: schedule 1-3 random bucket chaff
+		// blocks 15-120ms after a data burst turnaround (strictly disabled when Dormant).
+		if !s.IsDormant() && !s.cfg.DisableGapChaff && !hasControl && carry == nil && len(s.inCh) == 0 {
+			pendingGap = int(cryptoRandInt64(int64(s.cfg.GapChaffMinBlocks), int64(s.cfg.GapChaffMaxBlocks)))
+			if pendingGap > 0 {
+				armGap(cryptoRandDuration(s.cfg.GapChaffMinDelay, s.cfg.GapChaffMaxDelay))
 			}
 		}
 	}
@@ -1189,7 +1335,18 @@ func (s *TFCShaper) runCBR(ctx context.Context) error {
 	windowStart := time.Now()
 	nextStepAt := windowStart.Add(cryptoRandDuration(s.cfg.CBRStepIntervalMin, s.cfg.CBRStepIntervalMax))
 	s.enqueuedDemandBytes.Store(0)
-	var pendingBlocks [][]byte
+	var pendingBlocks []shapedBlock
+	var carry *queuedItem
+	defer func() {
+		if carry != nil {
+			carry.release()
+		}
+		for _, b := range pendingBlocks {
+			for _, item := range b.items {
+				item.release()
+			}
+		}
+	}()
 
 	for {
 		select {
@@ -1206,7 +1363,7 @@ func (s *TFCShaper) runCBR(ctx context.Context) error {
 					newIdx := rateIdx
 					if (observedBps > 0.75*float64(currentRate) || len(s.inCh) >= 4 || len(pendingBlocks) >= 4) && rateIdx+1 < len(rates) {
 						newIdx = rateIdx + 1
-					} else if observedBps < 0.25*float64(currentRate) && len(s.inCh) == 0 && len(pendingBlocks) == 0 && rateIdx > 0 {
+					} else if observedBps < 0.25*float64(currentRate) && len(s.inCh) == 0 && carry == nil && len(pendingBlocks) == 0 && rateIdx > 0 {
 						newIdx = rateIdx - 1
 					}
 					if newIdx != rateIdx {
@@ -1232,21 +1389,30 @@ func (s *TFCShaper) runCBR(ctx context.Context) error {
 			}
 
 			// Drain queued items non-blockingly up to one FixedBlockSize budget.
-			var batch []TFCItem
+			var batch []queuedItem
 			approx := 0
+			if carry != nil {
+				batch = append(batch, *carry)
+				approx = itemWireApprox(carry.TFCItem)
+				carry = nil
+			}
 		drainLoop:
 			for approx < blockSize {
 				select {
 				case item := <-s.inCh:
+					if len(batch) > 0 && !batch[0].sameBatch(item) {
+						carry = new(item)
+						break drainLoop
+					}
 					batch = append(batch, item)
-					approx += itemWireApprox(item)
+					approx += itemWireApprox(item.TFCItem)
 				default:
 					break drainLoop
 				}
 			}
 
 			if len(batch) > 0 {
-				blocks, err := s.packer.PackBatch(batch)
+				blocks, err := s.pack(batch)
 				if err != nil {
 					return err
 				}
@@ -1263,7 +1429,7 @@ func (s *TFCShaper) runCBR(ctx context.Context) error {
 
 			// Queue empty: emit encrypted FixedBlockSize chaff unless Dormant.
 			if !s.IsDormant() {
-				blk := s.packer.MakeChaffBlock(blockSize)
+				blk := shapedBlock{data: s.packer.MakeChaffBlock(blockSize)}
 				if err := s.emit(blk); err != nil {
 					return err
 				}

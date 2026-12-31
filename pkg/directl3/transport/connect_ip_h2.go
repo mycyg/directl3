@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -826,6 +827,7 @@ type h2BidiStream struct {
 
 	flowMu        sync.Mutex
 	flowCond      *sync.Cond
+	writeDeadline time.Time
 	connSendWin   int64
 	streamSendWin int64
 	maxFrameSize  int
@@ -1023,10 +1025,10 @@ func (s *h2BidiStream) readLoop(settingsCh chan<- bool, respCh chan<- h2StreamRe
 				}
 				return nil
 			})
-			s.writeMu.Lock()
-			_ = s.fr.WriteSettingsAck()
-			_ = s.bw.Flush()
-			s.writeMu.Unlock()
+			if err := s.writeControl(s.fr.WriteSettingsAck); err != nil {
+				fail(err)
+				return
+			}
 			if !seenSettings {
 				seenSettings = true
 				select {
@@ -1037,10 +1039,10 @@ func (s *h2BidiStream) readLoop(settingsCh chan<- bool, respCh chan<- h2StreamRe
 
 		case *http2.PingFrame:
 			if !f.IsAck() {
-				s.writeMu.Lock()
-				_ = s.fr.WritePing(true, f.Data)
-				_ = s.bw.Flush()
-				s.writeMu.Unlock()
+				if err := s.writeControl(func() error { return s.fr.WritePing(true, f.Data) }); err != nil {
+					fail(err)
+					return
+				}
 			}
 
 		case *http2.WindowUpdateFrame:
@@ -1106,17 +1108,35 @@ func (s *h2BidiStream) readLoop(settingsCh chan<- bool, respCh chan<- h2StreamRe
 	}
 }
 
+// HTTP/2 replies can be sent without any lane DATA write in progress.
+// Bound them independently without changing a concurrent DATA deadline.
+func (s *h2BidiStream) writeControl(write func() error) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	timer := time.AfterFunc(directl3.DefaultPongTimeout, func() {
+		_ = s.conn.NetConn().Close()
+	})
+	defer timer.Stop()
+	if err := write(); err != nil {
+		return err
+	}
+	return s.bw.Flush()
+}
+
 // Read drains received HTTP/2 DATA bytes and replenishes connection & stream
 // flow-control windows (true RFC 9113 backpressure).
 func (s *h2BidiStream) Read(p []byte) (int, error) {
 	n, err := s.rxBuf.read(p)
 	if n > 0 {
 		inc := uint32(n)
-		s.writeMu.Lock()
-		_ = s.fr.WriteWindowUpdate(0, inc)
-		_ = s.fr.WriteWindowUpdate(s.streamID, inc)
-		_ = s.bw.Flush()
-		s.writeMu.Unlock()
+		if writeErr := s.writeControl(func() error {
+			if err := s.fr.WriteWindowUpdate(0, inc); err != nil {
+				return err
+			}
+			return s.fr.WriteWindowUpdate(s.streamID, inc)
+		}); writeErr != nil {
+			return n, writeErr
+		}
 	}
 	return n, err
 }
@@ -1126,7 +1146,27 @@ func (s *h2BidiStream) Write(p []byte) (int, error) {
 	for len(p) > 0 {
 		s.flowMu.Lock()
 		for !s.closed && (s.connSendWin <= 0 || s.streamSendWin <= 0) {
+			if s.writeDeadline.IsZero() {
+				s.flowCond.Wait()
+				continue
+			}
+			if time.Until(s.writeDeadline) <= 0 {
+				s.closed = true
+				s.closeErr = os.ErrDeadlineExceeded
+				s.flowMu.Unlock()
+				// TLS Close would give close_notify another five seconds on a stuck peer.
+				_ = s.conn.NetConn().Close()
+				s.Close()
+				return written, os.ErrDeadlineExceeded
+			}
+			// TLS deadlines cannot wake a goroutine waiting for WINDOW_UPDATE.
+			timer := time.AfterFunc(time.Until(s.writeDeadline), func() {
+				s.flowMu.Lock()
+				s.flowCond.Broadcast()
+				s.flowMu.Unlock()
+			})
 			s.flowCond.Wait()
+			timer.Stop()
 		}
 		if s.closed {
 			err := s.closeErr
@@ -1259,13 +1299,27 @@ func (c *connectIPConn) TransportName() string { return TransportConnectIP }
 func (c *connectIPConn) RemoteAddr() net.Addr  { return c.tlsConn.RemoteAddr() }
 func (c *connectIPConn) LocalAddr() net.Addr   { return c.tlsConn.LocalAddr() }
 func (c *connectIPConn) SetDeadline(t time.Time) error {
-	return c.tlsConn.SetDeadline(t)
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.SetWriteDeadline(t)
 }
 func (c *connectIPConn) SetReadDeadline(t time.Time) error {
 	return c.tlsConn.SetReadDeadline(t)
 }
 func (c *connectIPConn) SetWriteDeadline(t time.Time) error {
-	return c.tlsConn.SetWriteDeadline(t)
+	s, ok := c.writer.(*h2BidiStream)
+	if !ok {
+		return c.tlsConn.SetWriteDeadline(t)
+	}
+	s.flowMu.Lock()
+	defer s.flowMu.Unlock()
+	if err := c.tlsConn.SetWriteDeadline(t); err != nil {
+		return err
+	}
+	s.writeDeadline = t
+	s.flowCond.Broadcast()
+	return nil
 }
 func (c *connectIPConn) Close() error {
 	c.closeOnce.Do(func() {

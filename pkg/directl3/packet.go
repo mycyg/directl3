@@ -39,18 +39,20 @@ type PacketMeta struct {
 	PayloadOff int
 	PayloadLen int
 
+	Fragmented       bool
+	Identification   uint16
 	FlowHash         uint32
 	SymFlowHash      uint32 // Direction-invariant canonical 5-tuple FNV-1a hash
-	IsExpress        bool   // Route to Lane 0
+	IsExpress        bool   // Prefer active Express
 	IsControl        bool   // Never drop under bulk backpressure (SYN/FIN/RST/DNS/ICMP)
-	IsDual           bool   // Dual-send on Lane 0 + 1 healthy bulk lane with dedup_id
+	IsDual           bool   // Two distinct eligible lanes share a dedup_id
 	IsTLSClientHello bool
 	IsTCPSYN         bool // TCP SYN or SYN-ACK
 	IsTCPFINRST      bool // TCP FIN or RST
 }
 
 // ParseAndClassify inspects an IPv4 (or minimal IPv6) packet from TUN and
-// computes its Lane 0 / Dual-Send / Flow-Pinned bulk classification.
+// computes its Express / Dual-Send / Flow-Pinned bulk classification.
 func ParseAndClassify(pkt []byte) PacketMeta {
 	var m PacketMeta
 	if len(pkt) < 1 {
@@ -64,7 +66,7 @@ func ParseAndClassify(pkt []byte) PacketMeta {
 	if m.Version == 6 && len(pkt) >= 40 {
 		return parseIPv6(pkt)
 	}
-	// Unknown L3 packet: default safely to Lane 0 express.
+	// Unknown L3 packet: default to Express.
 	m.TotalLen = len(pkt)
 	m.IsExpress = true
 	return m
@@ -96,29 +98,31 @@ func parseIPv4(pkt []byte) PacketMeta {
 	copy(m.SrcIP[:], pkt[12:16])
 	copy(m.DstIP[:], pkt[16:20])
 
-	// Check non-zero IPv4 fragment offset (bytes 6..7 low 13 bits).
-	fragOffset := binary.BigEndian.Uint16(pkt[6:8]) & 0x1fff
-
-	if fragOffset == 0 {
-		switch m.Proto {
-		case ProtoTCP:
-			if m.TotalLen >= m.IHL+20 {
-				m.SrcPort = binary.BigEndian.Uint16(pkt[m.IHL : m.IHL+2])
-				m.DstPort = binary.BigEndian.Uint16(pkt[m.IHL+2 : m.IHL+4])
-				dataOff := int(pkt[m.IHL+12]>>4) * 4
-				m.TCPFlags = pkt[m.IHL+13]
-				if dataOff >= 20 && m.IHL+dataOff <= m.TotalLen {
-					m.PayloadOff = m.IHL + dataOff
-					m.PayloadLen = m.TotalLen - m.PayloadOff
-				}
-			}
-		case ProtoUDP:
-			if m.TotalLen >= m.IHL+8 {
-				m.SrcPort = binary.BigEndian.Uint16(pkt[m.IHL : m.IHL+2])
-				m.DstPort = binary.BigEndian.Uint16(pkt[m.IHL+2 : m.IHL+4])
-				m.PayloadOff = m.IHL + 8
+	// MF includes the first fragment, even when the UDP header fits.
+	if binary.BigEndian.Uint16(pkt[6:8])&0x3fff != 0 {
+		m.Fragmented = true
+		m.Identification = binary.BigEndian.Uint16(pkt[4:6])
+		m.FlowHash = fnv1a5TupleV4(m.SrcIP, m.DstIP, m.Proto, m.Identification, 0)
+		return m
+	}
+	switch m.Proto {
+	case ProtoTCP:
+		if m.TotalLen >= m.IHL+20 {
+			m.SrcPort = binary.BigEndian.Uint16(pkt[m.IHL : m.IHL+2])
+			m.DstPort = binary.BigEndian.Uint16(pkt[m.IHL+2 : m.IHL+4])
+			dataOff := int(pkt[m.IHL+12]>>4) * 4
+			m.TCPFlags = pkt[m.IHL+13]
+			if dataOff >= 20 && m.IHL+dataOff <= m.TotalLen {
+				m.PayloadOff = m.IHL + dataOff
 				m.PayloadLen = m.TotalLen - m.PayloadOff
 			}
+		}
+	case ProtoUDP:
+		if m.TotalLen >= m.IHL+8 {
+			m.SrcPort = binary.BigEndian.Uint16(pkt[m.IHL : m.IHL+2])
+			m.DstPort = binary.BigEndian.Uint16(pkt[m.IHL+2 : m.IHL+4])
+			m.PayloadOff = m.IHL + 8
+			m.PayloadLen = m.TotalLen - m.PayloadOff
 		}
 	}
 
@@ -156,7 +160,7 @@ func parseIPv4(pkt []byte) PacketMeta {
 		m.IsControl = true
 	}
 
-	// Lane 0 Express classification:
+	// Express classification:
 	// TCP SYN/SYN-ACK/FIN/RST, DNS (:53), ICMP, or total length <= 180 bytes.
 	if m.IsControl || m.TotalLen <= ExpressMaxBytes {
 		m.IsExpress = true
@@ -327,7 +331,7 @@ func symFnv1a5TupleV6(srcIP, dstIP []byte, proto uint8, srcPort, dstPort uint16)
 	return h
 }
 
-// SelectBulkLane maps a flow hash to bulk lane index 1..numBulkLanes.
+// SelectBulkLane is the legacy v1.1 mapping. It maps a flow hash to bulk lane index 1..numBulkLanes.
 // If totalLanes <= 1, returns 0.
 func SelectBulkLane(flowHash uint32, totalLanes int) int {
 	if totalLanes <= 1 {

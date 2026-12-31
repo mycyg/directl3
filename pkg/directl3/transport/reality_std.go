@@ -187,18 +187,27 @@ func (s *RealityServer) buildRealityConfig() *reality.Config {
 // Handshake runs PreAuthGuard admission, upstream github.com/xtls/reality.Server
 // (with TwoPhaseFallbackConn isolating fast legitimate handshakes from slow probes),
 // and Stage-2 encrypted peer token authentication bound to the TLS 1.3 session.
-func (s *RealityServer) Handshake(ctx context.Context, rawConn net.Conn) (FrameConn, error) {
+func (s *RealityServer) Handshake(ctx context.Context, rawConn net.Conn) (result FrameConn, failure error) {
+	stage := directl3.StageRealityHandshake
+	defer func() {
+		if failure != nil {
+			failure = &directl3.StageError{Stage: stage, Err: failure}
+		}
+	}()
+
 	if s.closed.Load() {
 		_ = rawConn.Close()
 		return nil, net.ErrClosed
 	}
 
+	stage = directl3.StagePreAuth
 	releaseHS, err := s.guard.PreAuth.Acquire(ctx, rawConn.RemoteAddr())
 	if err != nil {
 		_ = rawConn.Close()
 		return nil, err
 	}
 	defer releaseHS()
+	stage = directl3.StageRealityHandshake
 
 	// Outer safety deadline on rawConn so half-open unauthenticated probes can
 	// never pin upstream reality.Server's io.Copy goroutine past HardDeadline.
@@ -226,17 +235,28 @@ func (s *RealityServer) Handshake(ctx context.Context, rawConn net.Conn) (FrameC
 	hsCtx = directl3.ContextWithFallbackAbort(hsCtx, abortClient)
 
 	rCfg := s.buildRealityConfig()
+	// Attribute the guard dial on this handshake, even with concurrent listeners.
+	var destFailed atomic.Bool
+	rCfg.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := s.guard.DialContext(ctx, network, addr)
+		if err != nil {
+			destFailed.Store(true)
+		}
+		return conn, err
+	}
 	cwConn := ensureCloseWriteConn(rawConn)
 
 	rConn, err := reality.Server(hsCtx, cwConn, rCfg)
 	if err != nil {
 		// Upstream reality.Server closes rawConn on error.
-		if strings.Contains(err.Error(), "failed to dial dest") {
+		if destFailed.Load() {
+			stage = directl3.StageDestDial
 			return nil, fmt.Errorf("%w: %v", ErrDestUnreachable, err)
 		}
 		return nil, fmt.Errorf("%w: %v", ErrFallbackHandled, err)
 	}
 	authed.Store(true)
+	stage = directl3.StagePeerAuth
 
 	// Stage 1 (TLS 1.3 REALITY) succeeded! Verify ShortID is still active and
 	// perform Stage-2 encrypted Peer Token verification bound to rConn.AuthKey.
@@ -446,7 +466,14 @@ func (c *RealityClient) Dial(ctx context.Context, target EntryTarget) (FrameConn
 	return fc, nil
 }
 
-func (c *RealityClient) handshakeOverConn(ctx context.Context, rawConn net.Conn, sni string) (FrameConn, error) {
+func (c *RealityClient) handshakeOverConn(ctx context.Context, rawConn net.Conn, sni string) (result FrameConn, failure error) {
+	stage := directl3.StageTLSHandshake
+	defer func() {
+		if failure != nil {
+			failure = &directl3.StageError{Stage: stage, Err: failure}
+		}
+	}()
+
 	spec, err := buildRealityChromeSpec(c.keepECH)
 	if err != nil {
 		return nil, fmt.Errorf("build uTLS Chrome spec: %w", err)
@@ -569,6 +596,7 @@ func (c *RealityClient) handshakeOverConn(ctx context.Context, rawConn net.Conn,
 		return nil, fmt.Errorf("%w: REALITY temporary certificate was not verified", ErrAuthFailed)
 	}
 
+	stage = directl3.StagePeerAuth
 	// Stage-2 encrypted per-peer authentication bound to derivedAuthKey.
 	tlsState := convertUTLSConnState(uConn.ConnectionState())
 	fc := newLengthPrefixedConn(uConn, rawConn, c.peerID, TransportRealityStd, &tlsState)

@@ -268,6 +268,7 @@ func makeTestHealthyLane(t *testing.T, id int, rtt time.Duration, hasRTT bool, d
 		for i := 0; i < 16; i++ {
 			h.RecordSojourn(200 * time.Millisecond)
 		}
+		h.Evaluate(t0)
 		if h.State() != LaneDegraded {
 			t.Fatalf("lane %d expected LaneDegraded, got %v", id, h.State())
 		}
@@ -1244,6 +1245,7 @@ func TestV11_SubDualIPBoundaryLengthsNoUnterminatedFrag(t *testing.T) {
 				MaxBlock:       maxBlk,
 				FixedBlockSize: maxBlk,
 			}
+			checkDualTunDelivery(t, cfg, maxBlk)
 			for _, delta := range []int{5, 4, 3, 2} {
 				pktLen := maxBlk - delta
 				for _, withPrefix := range []bool{false, true} {
@@ -1304,6 +1306,101 @@ func TestV11_SubDualIPBoundaryLengthsNoUnterminatedFrag(t *testing.T) {
 						t.Fatalf("byte conservation failed (maxBlk=%d profile=%s len=%d): stats=%d wire=%d",
 							maxBlk, profile, pktLen, snap.TotalWireBytes(), totalWire)
 					}
+				}
+			}
+		}
+	}
+}
+
+// Exercise both schedulers, both shapers and the real read loops on two independent pipes.
+func checkDualTunDelivery(t *testing.T, tfc TFCConfig, capacity int) {
+	t.Helper()
+	cfg := DefaultConfig()
+	cfg.Mode = ModeClient
+	cfg.Transport = TransportLowEntropy
+	cfg.Lanes = 2
+	cfg.PeerID = "peer"
+	cfg.Server = "127.0.0.1:1"
+	kg, err := Keygen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.RealityShortID = kg.ShortIDHex
+	cfg.TokenHex = kg.TokenHex
+	cfg.TFC = tfc
+	cfg.TFC.DisableGapChaff = true
+	cfg.TFC.CBRRatesBytesPerSec = []int{2000000}
+	tun := NewPipeTun("client", 1500, 16)
+	e, err := NewEngine(cfg, tun, EngineDeps{ClientTransport: &memTestClientTransport{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc := phasePeer(t, e.cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer pc.Revoke()
+	defer cancel()
+	for i, slot := range e.lanes {
+		a, b := phasePipe(t)
+		server, s, err := pc.AttachLane(i, e.sessionID, a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// net.Pipe has no TCP send buffer. Finish the server probe before starting the reverse one.
+		answerPhasePing(t, pc, server, b, time.Second)
+		b.SetReadDeadline(time.Time{})
+		go pc.engine.serverReadLoop(pc, server, s, nil)
+		client := newLaneConn(slot, pc.PeerID, e.sessionID, "", b, false, RollTarget{})
+		e.installClientLaneConn(ctx, slot, client, false)
+		limit := time.Now().Add(time.Second)
+		for !slot.health.HasRTT() && time.Now().Before(limit) {
+			time.Sleep(time.Millisecond)
+		}
+		if !slot.health.HasRTT() {
+			t.Fatal("initial ping failed")
+		}
+		go slot.shaper.Run(ctx)
+		go e.clientLaneWriteLoop(ctx, slot)
+	}
+	site := [4]byte{1, 2, 3, 4}
+	for _, down := range []bool{false, true} {
+		src, dst := pc.AssignedIP, site
+		send, lanes, rx, out := e.RouteOutboundPacket, e.lanes, pc.engine.stats, pc.engine.tun.(*PipeTun).OutChan()
+		if down {
+			src, dst = dst, src
+			send, lanes, rx, out = pc.RouteOutboundPacket, pc.lanes, e.stats, tun.OutChan()
+		}
+		for _, tcp := range []bool{false, true} {
+			for delta := 5; delta >= 2; delta-- {
+				n := capacity - delta
+				pkt := buildIPv4UDP(src, dst, 1000, 53, make([]byte, n-28))
+				if tcp {
+					pkt = buildIPv4TCP(src, dst, 1000, 443, 1, 2, 0, make([]byte, n-40))
+				}
+				before := rx.DedupHits.Load()
+				send(pkt)
+				limit := time.Now().Add(time.Second)
+				for (lanes[0].queue.Load().pending.Load() != 0 || lanes[1].queue.Load().pending.Load() != 0) && time.Now().Before(limit) {
+					time.Sleep(time.Millisecond)
+				}
+				// The next frame cannot be read until each previous packet reached the TUN or dedup ring.
+				for _, l := range lanes {
+					lc := l.active.Load()
+					if lc == nil || l.queue.Load().pending.Load() != 0 {
+						t.Fatalf("lane %d failed to drain", l.id)
+					}
+					if err := lc.sendControlNow(EncodeCtrlKeepalive(1)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if len(out) != 1 || !bytes.Equal(<-out, pkt) {
+					t.Fatalf("%s n=%d down=%v tcp=%v expected exactly one identical TUN packet", tfc.Profile, n, down, tcp)
+				}
+				want := uint64(0)
+				if delta == 5 {
+					want = 1
+				}
+				if got := rx.DedupHits.Load() - before; got != want {
+					t.Fatalf("n=%d down=%v tcp=%v dedup=%d want=%d", n, down, tcp, got, want)
 				}
 			}
 		}

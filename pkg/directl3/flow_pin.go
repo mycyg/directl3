@@ -26,9 +26,9 @@ const (
 
 	coherentUnmeasuredPenaltyMs = 40.0
 	coherentFallbackUnmeasMs    = 50.0
-	coherentQueuePenaltyPerPkt  = 15.0
-	coherentBulkPreferMarginMs  = 20.0
-	coherentFastTierMarginMs    = 15.0
+
+	coherentBulkPreferMarginMs = 20.0
+	coherentFastTierMarginMs   = 15.0
 )
 
 type flowPinEntry struct {
@@ -132,6 +132,17 @@ func (t *FlowCoherencyTable) PickOrPin(
 	now time.Time,
 	lanes []*laneSlot,
 ) (slot *laneSlot, inHandshake bool) {
+	return t.pickOrPin(symHash, pktBytes, isSYN, isFINRST, now, lanes, legacyView(lanes))
+}
+func (t *FlowCoherencyTable) pickOrPin(
+	symHash uint32,
+	pktBytes int,
+	isSYN bool,
+	isFINRST bool,
+	now time.Time,
+	lanes []*laneSlot,
+	view RouteView,
+) (slot *laneSlot, inHandshake bool) {
 	if len(lanes) <= 1 {
 		return nil, false
 	}
@@ -148,7 +159,7 @@ func (t *FlowCoherencyTable) PickOrPin(
 		if entry != nil {
 			entry.finSeen = true
 			entry.lastSeen = now
-			if entry.laneID >= 0 && entry.laneID < len(lanes) && lanes[entry.laneID].isHealthyForSend() {
+			if entry.laneID >= 0 && entry.laneID < len(lanes) && view.contains(lanes[entry.laneID]) {
 				return lanes[entry.laneID], true
 			}
 		}
@@ -161,13 +172,13 @@ func (t *FlowCoherencyTable) PickOrPin(
 			// Flow has graduated to bulk streaming.
 			return nil, false
 		}
-		if entry.laneID >= 0 && entry.laneID < len(lanes) && lanes[entry.laneID].isHealthyForSend() {
+		if entry.laneID >= 0 && entry.laneID < len(lanes) && view.contains(lanes[entry.laneID]) {
 			entry.txBytes += pktBytes
 			entry.lastSeen = now
 			return lanes[entry.laneID], true
 		}
 		// Pinned lane is dead/blackholed: re-select best healthy lane immediately.
-		chosen := selectBestCoherentLane(lanes, symHash)
+		chosen := selectBestCoherentLane(view.Eligible, symHash)
 		if chosen == nil {
 			return nil, false
 		}
@@ -180,7 +191,7 @@ func (t *FlowCoherencyTable) PickOrPin(
 	// Server responding with SYN-ACK right after ObserveInbound pinned the winning
 	// client SYN lane: honor the inbound-pinned lane instead of re-selecting!
 	if entry != nil && isSYN && entry.fromInboundSYN && entry.txBytes == 0 {
-		if entry.laneID >= 0 && entry.laneID < len(lanes) && lanes[entry.laneID].isHealthyForSend() {
+		if entry.laneID >= 0 && entry.laneID < len(lanes) && view.contains(lanes[entry.laneID]) {
 			entry.fromInboundSYN = false
 			entry.txBytes = pktBytes
 			entry.lastSeen = now
@@ -189,7 +200,7 @@ func (t *FlowCoherencyTable) PickOrPin(
 	}
 
 	// Fresh SYN or no active entry: select the best healthy RTT-aware lane.
-	chosen := selectBestCoherentLane(lanes, symHash)
+	chosen := selectBestCoherentLane(view.Eligible, symHash)
 	if chosen == nil {
 		return nil, false
 	}
@@ -218,7 +229,7 @@ func (t *FlowCoherencyTable) ObserveInbound(
 	now time.Time,
 	lanes []*laneSlot,
 ) {
-	t.observeInboundInternal(symHash, laneID, pktBytes, isSYN, false, now, lanes)
+	t.observeInboundInternal(symHash, laneID, pktBytes, isSYN, false, now, lanes, legacyView(lanes))
 }
 
 // ObserveInboundWithDual behaves like ObserveInbound while distinguishing
@@ -233,7 +244,7 @@ func (t *FlowCoherencyTable) ObserveInboundWithDual(
 	now time.Time,
 	lanes []*laneSlot,
 ) {
-	t.observeInboundInternal(symHash, laneID, pktBytes, isSYN, isDual, now, lanes)
+	t.observeInboundInternal(symHash, laneID, pktBytes, isSYN, isDual, now, lanes, legacyView(lanes))
 }
 
 func (t *FlowCoherencyTable) observeInboundInternal(
@@ -244,8 +255,9 @@ func (t *FlowCoherencyTable) observeInboundInternal(
 	isDual bool,
 	now time.Time,
 	lanes []*laneSlot,
+	view RouteView,
 ) {
-	if len(lanes) <= 1 || laneID < 0 || laneID >= len(lanes) {
+	if len(lanes) <= 1 || laneID < 0 || laneID >= len(lanes) || !view.contains(lanes[laneID]) {
 		return
 	}
 
@@ -253,9 +265,6 @@ func (t *FlowCoherencyTable) observeInboundInternal(
 	defer t.mu.Unlock()
 
 	if isSYN {
-		if !lanes[laneID].isHealthyForSend() {
-			return
-		}
 		// Distinguish inbound SYN-ACK replying to our own active outbound SYN from
 		// a brand-new inbound SYN: preserve existing.txBytes so client/server
 		// graduation counters stay aligned (avoiding 40-60B lag on client upload),
@@ -298,11 +307,11 @@ func (t *FlowCoherencyTable) observeInboundInternal(
 	// while still in the handshake phase (resolves any SYN-ACK dual-send race so
 	// ClientHello Seg 2 and ServerHello+Cert strictly share the exact same lane).
 	// Defense-in-depth: once past initial handshake alignment (>4 KiB), never let
-	// an inbound Lane 0 packet (e.g. a graduated peer's Express ACK) overwrite an
-	// already-healthy bulk lane pin onto Lane 0.
-	if !isDual && entry.txBytes < t.maxBytes && entry.rxBytes < t.maxBytes && lanes[laneID].isHealthyForSend() {
+	// an inbound Express packet (e.g. a graduated peer's Express ACK) overwrite an
+	// already-healthy Bulk pin onto Express.
+	if !isDual && entry.txBytes < t.maxBytes && entry.rxBytes < t.maxBytes {
 		allowLaneUpdate := true
-		if laneID == 0 && entry.laneID > 0 && entry.laneID < len(lanes) && lanes[entry.laneID].isHealthyForSend() {
+		if view.expressID(laneID) && entry.laneID >= 0 && entry.laneID < len(lanes) && !view.expressID(entry.laneID) && view.contains(lanes[entry.laneID]) {
 			if entry.txBytes > 4096 || entry.rxBytes > 4096 {
 				allowLaneUpdate = false
 			}
@@ -314,11 +323,14 @@ func (t *FlowCoherencyTable) observeInboundInternal(
 	}
 }
 
-// GraduatedBulkLane returns the previously pinned bulk lane (id > 0) for a
+// GraduatedBulkLane returns the previously pinned Bulk lane for a
 // graduated flow if it is still healthy, avoiding any mid-flow lane jump when
-// crossing HandshakeCoherentBytes. Returns nil if the flow was pinned to Lane 0,
+// crossing HandshakeCoherentBytes. Returns nil if the flow was pinned to Express,
 // has no entry, or the lane is unhealthy.
 func (t *FlowCoherencyTable) GraduatedBulkLane(symHash uint32, now time.Time, lanes []*laneSlot) *laneSlot {
+	return t.graduatedBulkLane(symHash, now, lanes, legacyView(lanes))
+}
+func (t *FlowCoherencyTable) graduatedBulkLane(symHash uint32, now time.Time, lanes []*laneSlot, view RouteView) *laneSlot {
 	if len(lanes) <= 1 {
 		return nil
 	}
@@ -326,10 +338,10 @@ func (t *FlowCoherencyTable) GraduatedBulkLane(symHash uint32, now time.Time, la
 	defer t.mu.Unlock()
 
 	entry, _ := t.findLocked(symHash, now)
-	if entry == nil || entry.laneID <= 0 || entry.laneID >= len(lanes) {
+	if entry == nil || view.expressID(entry.laneID) || entry.laneID < 0 || entry.laneID >= len(lanes) {
 		return nil
 	}
-	if !lanes[entry.laneID].isHealthyForSend() {
+	if !view.contains(lanes[entry.laneID]) {
 		return nil
 	}
 	entry.lastSeen = now
@@ -345,105 +357,16 @@ type scoredLane struct {
 // coherent flow:
 //   - Strongly prefers LaneHealthy over LaneDegraded (falls back to LaneDegraded
 //     only when zero LaneHealthy exist).
-//   - Scores each candidate as rttMs + len(sendCh)*15.0 + sojournP95Ms, where
-//     unmeasured lanes use minKnownRTT + 40ms (or 50ms if no lane has RTT yet).
-//   - Prefers bulk lanes 1..N-1 over Lane 0 when a bulk lane is within +20ms of
-//     the global best score, keeping Lane 0 clean and avoiding mid-flow jumps.
+//   - Uses smoothed RTT, weighted jitter, and the larger of cached P95
+//     and actual oldest wait. Unmeasured lanes use min RTT + 40ms.
+//   - Prefers Bulk within 20ms of the best candidate.
 //   - Among eligible candidates within +15ms of the best eligible score, picks
 //     deterministically via symHash % len(fastTier).
 func selectBestCoherentLane(lanes []*laneSlot, symHash uint32) *laneSlot {
-	if len(lanes) == 0 {
-		return nil
-	}
-
-	var healthy []*laneSlot
-	var degraded []*laneSlot
-	for _, s := range lanes {
-		if s == nil || !s.isHealthyForSend() {
-			continue
-		}
-		if s.health.State() == LaneHealthy {
-			healthy = append(healthy, s)
-		} else {
-			degraded = append(degraded, s)
-		}
-	}
-
-	pool := healthy
-	if len(pool) == 0 {
-		pool = degraded
-	}
-	if len(pool) == 0 {
-		return nil
-	}
-
-	minKnownRTT := math.Inf(1)
-	hasAnyRTT := false
-	for _, s := range pool {
-		if s.health.HasRTT() {
-			ms := float64(s.health.RTT()) / float64(time.Millisecond)
-			if ms < minKnownRTT {
-				minKnownRTT = ms
-			}
-			hasAnyRTT = true
-		}
-	}
-
-	unmeasuredMs := coherentFallbackUnmeasMs
-	if hasAnyRTT {
-		unmeasuredMs = minKnownRTT + coherentUnmeasuredPenaltyMs
-	}
-
-	scored := make([]scoredLane, 0, len(pool))
-	globalBest := math.Inf(1)
-	bestBulk := math.Inf(1)
-	hasBulk := false
-
-	for _, s := range pool {
-		rttMs := unmeasuredMs
-		if s.health.HasRTT() {
-			rttMs = float64(s.health.RTT()) / float64(time.Millisecond)
-		}
-		sc := rttMs + float64(len(s.sendCh))*coherentQueuePenaltyPerPkt + s.health.SojournP95Ms()
-		scored = append(scored, scoredLane{slot: s, score: sc})
-		if sc < globalBest {
-			globalBest = sc
-		}
-		if s.id > 0 {
-			hasBulk = true
-			if sc < bestBulk {
-				bestBulk = sc
-			}
-		}
-	}
-
-	useBulkOnly := hasBulk && bestBulk <= globalBest+coherentBulkPreferMarginMs
-	bestEligible := globalBest
-	if useBulkOnly {
-		bestEligible = bestBulk
-	}
-
-	fastTier := make([]*laneSlot, 0, len(scored))
-	threshold := bestEligible + coherentFastTierMarginMs
-	for _, item := range scored {
-		if useBulkOnly && item.slot.id == 0 {
-			continue
-		}
-		if item.score <= threshold {
-			fastTier = append(fastTier, item.slot)
-		}
-	}
-	if len(fastTier) == 0 {
-		return pool[0]
-	}
-	return fastTier[symHash%uint32(len(fastTier))]
+	return scoredChoice(lanes, nil, symHash)
 }
-
-// selectAltHealthyLane selects the lowest-RTT healthy alternative lane != exclude
-// for the 2nd redundancy copy of dual-sent handshake packets (SYN / SYN-ACK /
-// ClientHello Seg 1).
-func selectAltHealthyLane(lanes []*laneSlot, exclude *laneSlot, symHash uint32) *laneSlot {
-	if len(lanes) <= 1 {
+func scoredChoice(lanes []*laneSlot, exclude *laneSlot, symHash uint32) *laneSlot {
+	if len(lanes) == 0 {
 		return nil
 	}
 
@@ -479,6 +402,7 @@ func selectAltHealthyLane(lanes []*laneSlot, exclude *laneSlot, symHash uint32) 
 			hasAnyRTT = true
 		}
 	}
+
 	unmeasuredMs := coherentFallbackUnmeasMs
 	if hasAnyRTT {
 		unmeasuredMs = minKnownRTT + coherentUnmeasuredPenaltyMs
@@ -488,17 +412,14 @@ func selectAltHealthyLane(lanes []*laneSlot, exclude *laneSlot, symHash uint32) 
 	globalBest := math.Inf(1)
 	bestBulk := math.Inf(1)
 	hasBulk := false
+
 	for _, s := range pool {
-		rttMs := unmeasuredMs
-		if s.health.HasRTT() {
-			rttMs = float64(s.health.RTT()) / float64(time.Millisecond)
-		}
-		sc := rttMs + float64(len(s.sendCh))*coherentQueuePenaltyPerPkt + s.health.SojournP95Ms()
+		sc := s.health.networkScoreMs(unmeasuredMs) + max(s.health.SojournP95Ms(), s.queue.Load().oldestWaitMs(time.Now()))
 		scored = append(scored, scoredLane{slot: s, score: sc})
 		if sc < globalBest {
 			globalBest = sc
 		}
-		if s.id > 0 {
+		if s.isBulkForSend() {
 			hasBulk = true
 			if sc < bestBulk {
 				bestBulk = sc
@@ -506,27 +427,24 @@ func selectAltHealthyLane(lanes []*laneSlot, exclude *laneSlot, symHash uint32) 
 		}
 	}
 
-	// Mirror selectBestCoherentLane's bulk preference: prefer another fast bulk
-	// lane (within +20ms of global best) over Lane 0 so dual-send SYN/SYN-ACK
-	// races keep Lane 0 clean and avoid mid-flow jumps at 24 KiB graduation.
 	useBulkOnly := hasBulk && bestBulk <= globalBest+coherentBulkPreferMarginMs
 	bestEligible := globalBest
 	if useBulkOnly {
 		bestEligible = bestBulk
 	}
 
-	tier := make([]*laneSlot, 0, len(scored))
+	fastTier := make([]*laneSlot, 0, len(scored))
 	threshold := bestEligible + coherentFastTierMarginMs
 	for _, item := range scored {
-		if useBulkOnly && item.slot.id == 0 {
+		if useBulkOnly && !item.slot.isBulkForSend() {
 			continue
 		}
 		if item.score <= threshold {
-			tier = append(tier, item.slot)
+			fastTier = append(fastTier, item.slot)
 		}
 	}
-	if len(tier) == 0 {
+	if len(fastTier) == 0 {
 		return pool[0]
 	}
-	return tier[(symHash^0x9e3779b9)%uint32(len(tier))]
+	return fastTier[symHash%uint32(len(fastTier))]
 }

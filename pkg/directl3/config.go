@@ -92,18 +92,28 @@ func parseFlexibleDuration(v any) (time.Duration, error) {
 // EntryConfig defines a single generic TCP entry endpoint in the client's
 // priority-ordered multi-entry -> single-exit failover list.
 type EntryConfig struct {
-	Name       string `json:"name"`
-	Addr       string `json:"addr"`
-	Transport  string `json:"transport,omitempty"`
-	Priority   int    `json:"priority"`
-	ServerName string `json:"server_name,omitempty"`
-	PublicKey  string `json:"public_key,omitempty"`
-	ShortID    string `json:"short_id,omitempty"`
+	StandbyMode string `json:"standby_mode,omitempty"`
+	PathID      uint8  `json:"path_id,omitempty"`
+	Name        string `json:"name"`
+	Addr        string `json:"addr"`
+	Transport   string `json:"transport,omitempty"`
+	Priority    int    `json:"priority"`
+	ServerName  string `json:"server_name,omitempty"`
+	PublicKey   string `json:"public_key,omitempty"`
+	ShortID     string `json:"short_id,omitempty"`
 }
 
 // EntryFailoverConfig configures generic active-standby multi-entry failover and
 // idle-aware failback to higher-priority entries.
 type EntryFailoverConfig struct {
+	CommonFailureWindow   Duration `json:"common_failure_window,omitempty"`
+	StandbyFreshness      Duration `json:"standby_freshness,omitempty"`
+	WarmupQueueThreshold  Duration `json:"warmup_queue_threshold,omitempty"`
+	WarmupQueueWindow     Duration `json:"warmup_queue_window,omitempty"`
+	RecoveryStableWindow  Duration `json:"recovery_stable_window,omitempty"`
+	FailbackCheckInterval Duration `json:"failback_check_interval,omitempty"`
+	HandshakeQuietWindow  Duration `json:"handshake_quiet_window,omitempty"`
+
 	Mode                  string   `json:"mode"`                    // default "active-standby"
 	UnhealthyLaneRatio    float64  `json:"unhealthy_lane_ratio"`    // default 0.5
 	ProbeStandbyInterval  Duration `json:"probe_standby_interval"`  // default 60s
@@ -128,8 +138,8 @@ func (c *EntryFailoverConfig) NormalizeAndValidate() error {
 	if c.Mode == "" {
 		c.Mode = DefaultFailoverMode
 	}
-	if c.Mode != DefaultFailoverMode {
-		return fmt.Errorf("invalid entry_failover.mode %q: must be %q", c.Mode, DefaultFailoverMode)
+	if c.Mode != DefaultFailoverMode && c.Mode != LayeredMode {
+		return fmt.Errorf("invalid entry_failover.mode %q: must be %q or layered", c.Mode, DefaultFailoverMode)
 	}
 	if c.UnhealthyLaneRatio <= 0 {
 		c.UnhealthyLaneRatio = DefaultUnhealthyLaneRatio
@@ -151,9 +161,12 @@ func (c *EntryFailoverConfig) NormalizeAndValidate() error {
 
 // Config holds all runtime settings for DirectL3 v1.0 client or server.
 type Config struct {
-	Mode      string `json:"mode"`                // "client" or "server"
-	Transport string `json:"transport"`           // "reality-std" (default), "lowentropy", or "connect-ip"
-	Framer    string `json:"framer,omitempty"`    // legacy alias for Transport
+	PathLayout  []LaneSpec       `json:"path_layout,omitempty"`
+	ListenPaths map[uint16]uint8 `json:"listen_paths,omitempty"`
+	layout      *PathLayout
+	Mode        string `json:"mode"`             // "client" or "server"
+	Transport   string `json:"transport"`        // "reality-std" (default), "lowentropy", or "connect-ip"
+	Framer      string `json:"framer,omitempty"` // legacy alias for Transport
 
 	// Server multi-listen (single exit process sharing PeerTable & TUN).
 	ListenAddrs []string `json:"listen_addrs,omitempty"` // e.g. [":443", ":8443"]
@@ -226,28 +239,28 @@ type Config struct {
 // DefaultConfig returns a Config pre-populated with Rev 2 DirectL3 v1.0 defaults.
 func DefaultConfig() Config {
 	return Config{
-		Transport:            TransportRealityStd,
-		RealityMaxTimeDiff:   Duration(DefaultRealityMaxDiff),
-		ConnectIPPath:        DefaultConnectIPPath,
-		EntryFailover:        DefaultEntryFailoverConfig(),
-		TunName:              DefaultTunName,
-		TunMTU:               DefaultTunMTU,
-		Lanes:                DefaultLanes,
-		BulkQueueCap:         DefaultBulkQueueCap,
-		BulkECNThreshold:     DefaultBulkECNThreshold,
-		ExpressQueueCap:      DefaultExpressQueueCap,
-		NotsentLowat:         DefaultNotsentLowat,
-		UserTimeoutMs:        DefaultTCPUserTimeoutMs,
-		BulkCC:               DefaultBulkCC,
-		BrutalCwndGain:       DefaultBrutalCwndGain,
-		TFC:                  DefaultTFCConfig(),
-		Health:               DefaultHealthConfig(),
-		Lifecycle:            DefaultLifecycleConfig(),
-		FallbackGuard:        DefaultFallbackGuardConfig(),
-		DrainIdle:            Duration(DefaultDrainIdle),
-		DrainMax:             Duration(DefaultDrainMax),
-		StatsInterval:        Duration(DefaultStatsInterval),
-		StatsFile:            DefaultStatsFile,
+		Transport:              TransportRealityStd,
+		RealityMaxTimeDiff:     Duration(DefaultRealityMaxDiff),
+		ConnectIPPath:          DefaultConnectIPPath,
+		EntryFailover:          DefaultEntryFailoverConfig(),
+		TunName:                DefaultTunName,
+		TunMTU:                 DefaultTunMTU,
+		Lanes:                  DefaultLanes,
+		BulkQueueCap:           DefaultBulkQueueCap,
+		BulkECNThreshold:       DefaultBulkECNThreshold,
+		ExpressQueueCap:        DefaultExpressQueueCap,
+		NotsentLowat:           DefaultNotsentLowat,
+		UserTimeoutMs:          DefaultTCPUserTimeoutMs,
+		BulkCC:                 DefaultBulkCC,
+		BrutalCwndGain:         DefaultBrutalCwndGain,
+		TFC:                    DefaultTFCConfig(),
+		Health:                 DefaultHealthConfig(),
+		Lifecycle:              DefaultLifecycleConfig(),
+		FallbackGuard:          DefaultFallbackGuardConfig(),
+		DrainIdle:              Duration(DefaultDrainIdle),
+		DrainMax:               Duration(DefaultDrainMax),
+		StatsInterval:          Duration(DefaultStatsInterval),
+		StatsFile:              DefaultStatsFile,
 		DialTimeout:            Duration(DefaultDialTimeout),
 		HandshakeTimeout:       Duration(DefaultHandshakeTimeout),
 		LowEntropySplitDelay:   Duration(DefaultLowEntropySplit),
@@ -877,6 +890,9 @@ func (c *Config) NormalizeAndValidate() error {
 		}
 	}
 
+	if err := c.normalizeLayout(); err != nil {
+		return err
+	}
 	if c.TunName == "" {
 		c.TunName = DefaultTunName
 	}

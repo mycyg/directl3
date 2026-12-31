@@ -92,15 +92,19 @@ func (m *EntryManager) Switches() uint64 {
 }
 
 // ShouldFailover reports whether lane health warrants failing over to a standby entry:
-// Lane 0 blackholed OR unhealthyLanes / totalLanes >= UnhealthyLaneRatio.
+// Layered mode exhausts the active path first. Legacy mode uses Lane 0 or the unhealthy ratio.
 func (m *EntryManager) ShouldFailover(lane0Blackholed bool, unhealthyLanes, totalLanes int) bool {
 	m.mu.Lock()
 	n := len(m.entries)
+	layered := m.cfg.Mode == LayeredMode
 	ratio := m.cfg.UnhealthyLaneRatio
 	m.mu.Unlock()
 
 	if n <= 1 || totalLanes <= 0 {
 		return false
+	}
+	if layered {
+		return unhealthyLanes >= totalLanes
 	}
 	if lane0Blackholed {
 		return true
@@ -197,7 +201,7 @@ func (m *EntryManager) RecordStandbyProbe(idx int, ok bool, currentThroughputKBp
 	return m.entries[m.activeIdx], false
 }
 
-// StandbyProbeLoop periodically probes standby/higher-priority entries while
+// StandbyProbeLoop periodically probes higher-priority entries while
 // probesAllowed() returns true (automatically paused during dormant mode).
 func (m *EntryManager) StandbyProbeLoop(
 	ctx context.Context,
@@ -224,11 +228,10 @@ func (m *EntryManager) StandbyProbeLoop(
 			if probesAllowed != nil && !probesAllowed() {
 				continue
 			}
-			activeIdx := m.ActiveIndex()
 			entries := m.Entries()
 			for idx, entry := range entries {
-				if idx == activeIdx {
-					continue
+				if entry.Priority >= m.ActiveEntry().Priority {
+					break
 				}
 				if ctx.Err() != nil {
 					return

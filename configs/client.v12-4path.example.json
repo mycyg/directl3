@@ -1,0 +1,127 @@
+{
+  "mode": "client",
+  "transport": "reality-std",
+  "peer_id": "peer-alpha",
+  "token_hex": "<peer token_hex from directl3 keygen>",
+  "reality_public_key": "<server public_key_hex from directl3 keygen>",
+  "reality_short_id": "<peer short_id_hex from directl3 keygen>",
+  "reality_server_name": "www.example.com",
+  "entries": [
+    {
+      "name": "HK",
+      "path_id": 1,
+      "priority": 1,
+      "standby_mode": "primary",
+      "addr": "203.0.113.11:443"
+    },
+    {
+      "name": "JP",
+      "path_id": 2,
+      "priority": 2,
+      "standby_mode": "hot",
+      "addr": "203.0.113.12:8443"
+    },
+    {
+      "name": "SG_Alt",
+      "path_id": 3,
+      "priority": 3,
+      "standby_mode": "cold",
+      "addr": "203.0.113.13:9443"
+    },
+    {
+      "name": "Direct",
+      "path_id": 4,
+      "priority": 4,
+      "standby_mode": "cold",
+      "addr": "203.0.113.14:10443"
+    }
+  ],
+  "tun_name": "tun-dl3",
+  "tun_mtu": 1380,
+  "lanes": 9,
+  "bulk_cc": "bbr",
+  "handshake_coherent_bytes": 24576,
+  "handshake_coherent_ttl": "8s",
+  "tfc": {
+    "profile": "stealth-bucket",
+    "max_block": 1424,
+    "buckets": [
+      256,
+      512,
+      1024,
+      1424
+    ]
+  },
+  "lifecycle": {
+    "dormant_mode": "disabled",
+    "dormant_after": "3m",
+    "wake_dial_min": "0s",
+    "wake_dial_max": "50ms",
+    "roll_age_min": "6m",
+    "roll_age_max": "15m",
+    "roll_bytes_min": 157286400,
+    "roll_bytes_max": 419430400
+  },
+  "stats_interval": "10s",
+  "stats_file": "/tmp/directl3-stats.json",
+  "path_layout": [
+    {
+      "id": 0,
+      "path_id": 1,
+      "role": 1
+    },
+    {
+      "id": 1,
+      "path_id": 1,
+      "role": 2
+    },
+    {
+      "id": 2,
+      "path_id": 1,
+      "role": 2
+    },
+    {
+      "id": 3,
+      "path_id": 2,
+      "role": 1
+    },
+    {
+      "id": 4,
+      "path_id": 2,
+      "role": 2
+    },
+    {
+      "id": 5,
+      "path_id": 3,
+      "role": 1
+    },
+    {
+      "id": 6,
+      "path_id": 3,
+      "role": 2
+    },
+    {
+      "id": 7,
+      "path_id": 4,
+      "role": 1
+    },
+    {
+      "id": 8,
+      "path_id": 4,
+      "role": 2
+    }
+  ],
+  "entry_failover": {
+    "mode": "layered",
+    "common_failure_window": "10s",
+    "standby_freshness": "15s",
+    "warmup_queue_threshold": "150ms",
+    "warmup_queue_window": "1s",
+    "recovery_stable_window": "30s",
+    "failback_check_interval": "60s",
+    "failback_healthy_checks": 3,
+    "failback_idle_kbps": 200,
+    "handshake_quiet_window": "1s"
+  },
+  "tun_cidr": "198.51.100.2/24"
+}

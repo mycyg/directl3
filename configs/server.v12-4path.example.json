@@ -1,0 +1,95 @@
+{
+  "mode": "server",
+  "transport": "reality-std",
+  "listen_addrs": [
+    ":443",
+    ":8443",
+    ":9443",
+    ":10443"
+  ],
+  "reality_private_key": "<output.private_key_hex from directl3 keygen>",
+  "reality_dest": "www.example.com:443",
+  "reality_server_names": [
+    "www.example.com"
+  ],
+  "peers": [
+    {
+      "id": "peer-alpha",
+      "short_id": "<output.short_id_hex from directl3 keygen>",
+      "token_hex": "<output.token_hex from directl3 keygen>",
+      "assigned_ip": "198.51.100.2"
+    }
+  ],
+  "tun_name": "tun-dl3",
+  "tun_mtu": 1380,
+  "tun_cidr": "198.51.100.1/24",
+  "lanes": 9,
+  "bulk_cc": "bbr",
+  "handshake_coherent_bytes": 24576,
+  "handshake_coherent_ttl": "8s",
+  "tfc": {
+    "profile": "stealth-bucket",
+    "max_block": 1424,
+    "buckets": [
+      256,
+      512,
+      1024,
+      1424
+    ]
+  },
+  "stats_interval": "10s",
+  "stats_file": "/tmp/directl3-stats.json",
+  "path_layout": [
+    {
+      "id": 0,
+      "path_id": 1,
+      "role": 1
+    },
+    {
+      "id": 1,
+      "path_id": 1,
+      "role": 2
+    },
+    {
+      "id": 2,
+      "path_id": 1,
+      "role": 2
+    },
+    {
+      "id": 3,
+      "path_id": 2,
+      "role": 1
+    },
+    {
+      "id": 4,
+      "path_id": 2,
+      "role": 2
+    },
+    {
+      "id": 5,
+      "path_id": 3,
+      "role": 1
+    },
+    {
+      "id": 6,
+      "path_id": 3,
+      "role": 2
+    },
+    {
+      "id": 7,
+      "path_id": 4,
+      "role": 1
+    },
+    {
+      "id": 8,
+      "path_id": 4,
+      "role": 2
+    }
+  ],
+  "listen_paths": {
+    "443": 1,
+    "8443": 2,
+    "9443": 3,
+    "10443": 4
+  }
+}

@@ -1765,3 +1765,119 @@ func clientHelloHasExtension(body []byte, extID uint16) bool {
 	}
 	return false
 }
+
+func TestPhase1T1H2ZeroWindow(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+	conn := tls.Client(a, &tls.Config{ServerName: "localhost"})
+	s := &h2BidiStream{conn: conn, rxBuf: newH2RxBuffer(), readerDone: make(chan struct{}), connSendWin: 65535}
+	close(s.readerDone)
+	s.flowCond = sync.NewCond(&s.flowMu)
+	c := newConnectIPConn(s, s, conn, a, "peer", nil, func() { s.Close() })
+	defer c.Close()
+	if err := c.SetWriteDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := c.WriteBlock(buildValidIPv4Packet([4]byte{1}, [4]byte{2}, nil)); done <- err }()
+	select {
+	case err := <-done:
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() || !s.closed {
+			t.Fatalf("closed=%v err=%v", s.closed, err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("flow control wait did not time out")
+	}
+}
+
+func TestPhase1H2ClearAndRearm(t *testing.T) {
+	cfg, roots := generateSelfSignedTLSConfig(t, "localhost", nil)
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	conn := tls.Client(a, &tls.Config{ServerName: "localhost", RootCAs: roots})
+	server := tls.Server(b, cfg)
+	handshake := make(chan error, 1)
+	go func() { handshake <- server.Handshake() }()
+	if err := conn.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-handshake; err != nil {
+		t.Fatal(err)
+	}
+	s := &h2BidiStream{conn: conn, rxBuf: newH2RxBuffer(), readerDone: make(chan struct{}), streamSendWin: 1024}
+	close(s.readerDone)
+	s.flowCond = sync.NewCond(&s.flowMu)
+	c := newConnectIPConn(s, s, conn, a, "peer", nil, func() { s.Close() })
+	if err := c.SetWriteDeadline(time.Now().Add(60 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := c.WriteBlock(buildValidIPv4Packet([4]byte{1}, [4]byte{2}, nil)); done <- err }()
+	time.Sleep(10 * time.Millisecond)
+	if err := c.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("cleared deadline still fired: %v", err)
+	case <-time.After(80 * time.Millisecond):
+	}
+	if err := c.SetWriteDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	// The TLS peer deliberately never reads close_notify.
+	select {
+	case err := <-done:
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatalf("timeout: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timeout stuck closing TLS")
+	}
+}
+
+func TestPhase1TruncatedFirstBlock(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	go func() { defer b.Close(); _, _ = b.Write([]byte{0, 1}) }()
+	if _, err := newLengthPrefixedConn(a, a, "peer", TransportRealityStd, nil).ReadBlock(); err != io.ErrUnexpectedEOF {
+		t.Fatalf("length prefix without body: %v", err)
+	}
+	a2, b2 := net.Pipe()
+	defer a2.Close()
+	rx, err := newLowEntropyFrameConn(a2, "peer", leDirKeys{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := newLowEntropyFrameConn(b2, "peer", leDirKeys{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { defer b2.Close(); _, _ = tx.writeChunkLocked(leFlagMore, []byte{1}) }()
+	if _, err := rx.ReadBlock(); err != io.ErrUnexpectedEOF {
+		t.Fatalf("non-final chunk without continuation: %v", err)
+	}
+}
+
+func TestPhase1H2BlockedWindowUpdate(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	bw := bufio.NewWriter(a)
+	s := &h2BidiStream{conn: tls.Client(a, &tls.Config{ServerName: "localhost"}), bw: bw,
+		fr: http2.NewFramer(bw, a), streamID: 1, rxBuf: newH2RxBuffer()}
+	s.rxBuf.push([]byte{1})
+	done := make(chan error, 1)
+	go func() { _, err := s.Read(make([]byte, 1)); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("blocked WINDOW_UPDATE succeeded")
+		}
+	case <-time.After(directl3.DefaultPongTimeout + time.Second):
+		t.Fatal("reading DATA stalled behind WINDOW_UPDATE")
+	}
+}

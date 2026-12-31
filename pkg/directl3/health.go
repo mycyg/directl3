@@ -188,6 +188,7 @@ type SojournTracker struct {
 	mu      sync.Mutex
 	samples []float64
 	scratch []float64
+	dirty   bool
 	head    int
 	count   int
 }
@@ -210,6 +211,7 @@ func (st *SojournTracker) Record(d time.Duration) {
 	}
 	ms := float64(d) / float64(time.Millisecond)
 	st.mu.Lock()
+	st.dirty = true
 	st.samples[st.head] = ms
 	st.head = (st.head + 1) % len(st.samples)
 	if st.count < len(st.samples) {
@@ -245,11 +247,22 @@ func (st *SojournTracker) Count() int {
 	return st.count
 }
 
-// Reset clears all recorded sojourn samples.
+// End a burst after a full evaluation period with neither a new write
+// nor pending bytes. A cached spike is not a second observation.
+func (st *SojournTracker) endInterval(empty bool) {
+	st.mu.Lock()
+	if empty && !st.dirty {
+		st.head, st.count = 0, 0
+	}
+	st.dirty = false
+	st.mu.Unlock()
+}
+
 func (st *SojournTracker) Reset() {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	clear(st.samples)
+	st.dirty = false
 	st.head = 0
 	st.count = 0
 }
@@ -267,6 +280,7 @@ type HealthAction struct {
 
 // HealthSnapshot is a point-in-time diagnostic view of a lane's health state.
 type HealthSnapshot struct {
+	LatePongs      uint64        `json:"late_pongs"`
 	LaneID         int           `json:"lane_id"`
 	State          LaneState     `json:"state"`
 	StateName      string        `json:"state_name"`
@@ -305,13 +319,20 @@ type LaneHealth struct {
 	dormant         bool
 	nextKeepaliveAt time.Time
 
-	probeInFlight bool
-	probeSentAt   time.Time
-	missedPongs   int
-	pingSeq       uint32
-	pendingPings  [pendingPingHistoryCapacity]pendingPing
-	pendingHead   int
+	asyncProbe, noProbes          bool
+	probeRequestedAt, probeWaitAt time.Time
+	unackedTxSince, afterPingTx   time.Time
+	latePongs                     uint64
+	cachedP95                     float64
+	probeInFlight                 bool
+	probeSentAt                   time.Time
+	missedPongs                   int
+	pingSeq                       uint32
+	pendingPings                  [pendingPingHistoryCapacity]pendingPing
+	pendingHead                   int
 
+	rttVar    time.Duration
+	samples   uint64
 	hasRTT    bool
 	ewmaRTT   time.Duration
 	lastRTTAt time.Time
@@ -362,15 +383,39 @@ func (h *LaneHealth) issuePingLocked(now time.Time) (uint32, int64) {
 	seq := h.pingSeq
 	monoNs := h.monoNsLocked(now)
 	h.probeInFlight = true
-	h.probeSentAt = now
+	h.probeRequestedAt = now
+	h.afterPingTx = time.Time{}
+	if h.asyncProbe {
+		now = time.Time{}
+		monoNs = 0
+	} else {
+		h.pingsSent++
+	}
+	h.probeSentAt, h.probeWaitAt = now, now
 	h.pendingPings[h.pendingHead] = pendingPing{
 		seq:      seq,
 		txMonoNs: monoNs,
 		sentAt:   now,
 	}
 	h.pendingHead = (h.pendingHead + 1) % pendingPingHistoryCapacity
-	h.pingsSent++
 	return seq, monoNs
+}
+
+// Called with the lane write lock held. A Pong can arrive before WriteBlock returns.
+func (h *LaneHealth) startProbe(seq uint32, now time.Time) int64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	mono := h.monoNsLocked(now)
+	h.probeSentAt = now
+	h.pendingPings[(h.pendingHead+len(h.pendingPings)-1)%len(h.pendingPings)] = pendingPing{seq, mono, now}
+	h.pingsSent++
+	return mono
+}
+
+func (h *LaneHealth) waitForPong(now time.Time) {
+	h.mu.Lock()
+	h.probeWaitAt = now
+	h.mu.Unlock()
 }
 
 func (h *LaneHealth) recomputeBaselineStateLocked() LaneState {
@@ -393,11 +438,14 @@ func (h *LaneHealth) OnConnected(now time.Time) {
 	h.connectedAt = now
 	h.lastRxValidAt = now
 	h.lastTxAt = time.Time{}
+	h.samples, h.rttVar = 0, 0
 	h.hasRTT = false
 	h.ewmaRTT = 0
 	h.lastRTTAt = time.Time{}
 	h.probeInFlight = false
-	h.probeSentAt = time.Time{}
+	h.probeSentAt, h.probeWaitAt, h.probeRequestedAt = time.Time{}, time.Time{}, time.Time{}
+	h.unackedTxSince, h.afterPingTx = time.Time{}, time.Time{}
+	h.cachedP95 = 0
 	h.missedPongs = 0
 	h.sojournDegraded = false
 	clear(h.pendingPings[:])
@@ -412,9 +460,13 @@ func (h *LaneHealth) OnDisconnected() {
 	defer h.mu.Unlock()
 
 	h.state = LaneConnecting
+	h.probeSentAt, h.probeWaitAt, h.probeRequestedAt = time.Time{}, time.Time{}, time.Time{}
 	h.probeInFlight = false
+	h.unackedTxSince, h.afterPingTx = time.Time{}, time.Time{}
+	h.cachedP95 = 0
 	h.missedPongs = 0
 	h.sojournDegraded = false
+	clear(h.pendingPings[:])
 }
 
 // OnTx records an outbound data transmission on this lane.
@@ -423,6 +475,12 @@ func (h *LaneHealth) OnTx(now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.lastTxAt = now
+	if h.unackedTxSince.IsZero() {
+		h.unackedTxSince = now
+	}
+	if h.probeInFlight && !h.probeSentAt.IsZero() && h.afterPingTx.IsZero() {
+		h.afterPingTx = now
+	}
 }
 
 // OnRxValid records arrival of a valid, authenticated & decrypted peer frame on
@@ -439,16 +497,13 @@ func (h *LaneHealth) OnRxValid(now time.Time) {
 }
 
 // OnPong processes a directed CtrlPong reply received on this exact lane.
-// It validates seq against recently sent pings, updates lastRxValidAt and EWMA
-// LaneRTT, resets missedPongs=0, clears probeInFlight, and restores LaneHealthy
-// (unless queue sojourn is currently degraded).
 func (h *LaneHealth) OnPong(seq uint32, echoMonoNs int64, now time.Time) (rtt time.Duration, ok bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	matchedIdx := -1
 	for i := range h.pendingPings {
-		if h.pendingPings[i].seq != 0 && h.pendingPings[i].seq == seq {
+		if h.pendingPings[i].seq != 0 && h.pendingPings[i].seq == seq && h.pendingPings[i].txMonoNs == echoMonoNs && !h.pendingPings[i].sentAt.IsZero() {
 			matchedIdx = i
 			break
 		}
@@ -461,12 +516,12 @@ func (h *LaneHealth) OnPong(seq uint32, echoMonoNs int64, now time.Time) (rtt ti
 	// Consume matched ping entry so replayed pongs cannot corrupt RTT.
 	h.pendingPings[matchedIdx] = pendingPing{}
 
-	// Prefer echoed monotonic timestamp if it matches what we sent; otherwise use sent.sentAt.
-	if echoMonoNs == sent.txMonoNs {
-		rtt = time.Duration(h.monoNsLocked(now) - echoMonoNs)
-	} else {
-		rtt = now.Sub(sent.sentAt)
+	if !h.probeInFlight || seq != h.pingSeq || (!h.probeWaitAt.IsZero() && now.Sub(h.probeWaitAt) >= h.cfg.PongTimeout) {
+		h.latePongs++
+		return 0, false
 	}
+	h.unackedTxSince = h.afterPingTx
+	rtt = now.Sub(sent.sentAt)
 	if rtt < 0 {
 		rtt = 0
 	}
@@ -475,10 +530,13 @@ func (h *LaneHealth) OnPong(seq uint32, echoMonoNs int64, now time.Time) (rtt ti
 		h.ewmaRTT = rtt
 		h.hasRTT = true
 	} else {
+		delta := (rtt - h.ewmaRTT).Abs()
+		h.rttVar = time.Duration(.75*float64(h.rttVar) + .25*float64(delta))
 		alpha := h.cfg.RTTAlpha
 		h.ewmaRTT = time.Duration((1.0-alpha)*float64(h.ewmaRTT) + alpha*float64(rtt))
 	}
 
+	h.samples++
 	h.pongsReceived++
 	h.lastRxValidAt = now
 	h.lastRTTAt = now
@@ -491,24 +549,8 @@ func (h *LaneHealth) OnPong(seq uint32, echoMonoNs int64, now time.Time) (rtt ti
 	return rtt, true
 }
 
-// RecordSojourn records a packet's outbound queue sojourn latency and updates
-// sojourn-based degradation state (> SojournDegradeMs -> LaneDegraded).
-func (h *LaneHealth) RecordSojourn(d time.Duration) {
-	h.sojourn.Record(d)
-	p95 := h.sojourn.P95Ms()
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	if !h.sojournDegraded && p95 > h.cfg.SojournDegradeMs {
-		h.sojournDegraded = true
-	} else if h.sojournDegraded && p95 <= h.cfg.SojournRecoverMs {
-		h.sojournDegraded = false
-	}
-	if h.state != LaneConnecting && h.state != LaneBlackholed {
-		h.state = h.recomputeBaselineStateLocked()
-	}
-}
+// RecordSojourn only appends a sample. Evaluate refreshes the routing cache.
+func (h *LaneHealth) RecordSojourn(d time.Duration) { h.sojourn.Record(d) }
 
 // SetDormant switches idle keepalive pacing between active idle [12s..25s] and
 // dormant [60s..90s], rescheduling the next keepalive deadline relative to now/lastRxValidAt.
@@ -534,11 +576,11 @@ func (h *LaneHealth) SetDormant(dormant bool, now time.Time) {
 // Evaluate advances the lane health state machine to time now and returns any
 // probe action or state transition the caller must execute.
 func (h *LaneHealth) Evaluate(now time.Time) HealthAction {
-	p95 := h.sojourn.P95Ms()
-
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	p95 := h.sojourn.P95Ms()
+	h.cachedP95 = p95
 	prev := h.state
 	if h.state == LaneConnecting || h.state == LaneBlackholed {
 		return HealthAction{
@@ -554,11 +596,17 @@ func (h *LaneHealth) Evaluate(now time.Time) HealthAction {
 		h.sojournDegraded = false
 	}
 
+	// CONNECT-IP has no private control frames but still needs queue pressure updates.
+	if h.noProbes {
+		h.state = h.recomputeBaselineStateLocked()
+		return HealthAction{State: h.state, PrevState: prev, StateChanged: prev != h.state}
+	}
+
 	// 1. Check in-flight directed CtrlPing timeout.
 	//    Once probeInFlight is true, ONLY a matching OnPong(seq, ...) clears it;
 	//    unsolicited peer RX cannot prove forward-path reachability during a 1-way TX blackhole.
 	if h.probeInFlight {
-		if now.Sub(h.probeSentAt) >= h.cfg.PongTimeout {
+		if !h.probeWaitAt.IsZero() && now.Sub(h.probeWaitAt) >= h.cfg.PongTimeout {
 			h.missedPongs++
 			if h.missedPongs >= h.cfg.MaxMissedPongs {
 				h.probeInFlight = false
@@ -598,13 +646,12 @@ func (h *LaneHealth) Evaluate(now time.Time) HealthAction {
 	// 2. No probe currently in flight: refresh baseline state (sojourn recovery/degradation).
 	h.state = h.recomputeBaselineStateLocked()
 
-	// 3. Active-TX silence rule:
-	//    If this lane sent real data recently (since(lastTxAt) < ActiveTxWindow)
-	//    AND has received no valid decrypted peer frame for >= TxSilenceProbe (3s),
-	//    send an on-demand CtrlPing on THIS exact lane!
+	// 3. Inbound traffic cannot acknowledge our writes. A single short
+	// transmission can outlive ActiveTxWindow before it needs a probe.
 	activeTx := !h.lastTxAt.IsZero() && now.Sub(h.lastTxAt) < h.cfg.ActiveTxWindow
 	rxSilent := now.Sub(h.lastRxValidAt) >= h.cfg.TxSilenceProbe
-	if activeTx && rxSilent {
+	overdue := !h.unackedTxSince.IsZero() && now.Sub(h.unackedTxSince) >= h.cfg.TxSilenceProbe
+	if !h.dormant && (activeTx && rxSilent || overdue) {
 		seq, monoNs := h.issuePingLocked(now)
 		return HealthAction{
 			SendPing:     true,
@@ -710,12 +757,13 @@ func (h *LaneHealth) TriggerProbe(now time.Time) (seq uint32, monoNs int64, ok b
 
 // SojournP95Ms returns the current p95 queue sojourn latency in milliseconds.
 func (h *LaneHealth) SojournP95Ms() float64 {
-	return h.sojourn.P95Ms()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.cachedP95
 }
 
 // Snapshot returns a thread-safe HealthSnapshot for stats/logging.
 func (h *LaneHealth) Snapshot() HealthSnapshot {
-	p95 := h.sojourn.P95Ms()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return HealthSnapshot{
@@ -727,11 +775,22 @@ func (h *LaneHealth) Snapshot() HealthSnapshot {
 		MissedPongs:    h.missedPongs,
 		ProbeInFlight:  h.probeInFlight,
 		Dormant:        h.dormant,
-		SojournP95Ms:   p95,
+		SojournP95Ms:   h.cachedP95,
+		LatePongs:      h.latePongs,
 		LastTxAt:       h.lastTxAt,
 		LastRxValidAt:  h.lastRxValidAt,
 		PingsSent:      h.pingsSent,
 		PongsReceived:  h.pongsReceived,
 		BlackholeCount: h.blackholeCount,
 	}
+}
+
+func (h *LaneHealth) networkScoreMs(fallback float64) float64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.hasRTT {
+		return fallback
+	}
+	weight := min(1., max(0., (float64(h.samples)-1)/4))
+	return (float64(h.ewmaRTT) + 2*weight*float64(h.rttVar)) / float64(time.Millisecond)
 }

@@ -150,6 +150,9 @@ func (c *lengthPrefixedConn) ReadBlock() ([]byte, error) {
 	}
 	buf := make([]byte, n)
 	if _, err := io.ReadFull(c.stream, buf); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
 	return buf, nil

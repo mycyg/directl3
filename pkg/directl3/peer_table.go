@@ -45,11 +45,16 @@ type PeerContext struct {
 	revoked   atomic.Bool
 	dormant   atomic.Bool
 
-	sessionMu sync.Mutex
-	dedup     *SessionDedup
-	dedupSeq  atomic.Uint32
+	sessionMu    sync.Mutex
+	layered      bool
+	path         PathState
+	previousPath drainingPath
+	sendPath     atomic.Uint32
+	dedup        *SessionDedup
+	dedupSeq     atomic.Uint32
 
-	lanes   []*laneSlot
+	lanes []*laneSlot
+	datagramRoutes
 	flowPin *FlowCoherencyTable
 	stats   PeerStats
 
@@ -82,8 +87,8 @@ func newPeerContext(parentCtx context.Context, engine *Engine, rec PeerRecord) (
 	pc.dedupSeq.Store(uint32(NewInitialDedupSeq(cfg.DeterministicDedupZero)))
 
 	for i := 0; i < cfg.Lanes; i++ {
-		slot, err := newLaneSlot(i, cfg, isConnectIP, func(s *laneSlot) func([]byte) error {
-			return func(block []byte) error {
+		slot, err := newLaneSlot(i, cfg, isConnectIP, func(s *laneSlot) func(shapedBlock) error {
+			return func(block shapedBlock) error {
 				return pc.emitShapedBlock(s, block)
 			}
 		})
@@ -91,6 +96,9 @@ func newPeerContext(parentCtx context.Context, engine *Engine, rec PeerRecord) (
 			cancel()
 			return nil, fmt.Errorf("init peer %q lane %d: %w", rec.ID, i, err)
 		}
+		slot.peer = pc
+		slot.mu = &pc.sessionMu
+		slot.sendPath = &pc.sendPath
 		pc.lanes[i] = slot
 	}
 
@@ -116,13 +124,8 @@ func (pc *PeerContext) startLoops() {
 		}(slot)
 	}
 
-	if !pc.connectIP {
-		pc.wg.Add(1)
-		go func() {
-			defer pc.wg.Done()
-			pc.healthLoop()
-		}()
-	}
+	pc.wg.Add(1)
+	go func() { defer pc.wg.Done(); pc.healthLoop() }()
 }
 
 // IsRevoked reports whether this peer has been revoked online.
@@ -132,6 +135,8 @@ func (pc *PeerContext) IsRevoked() bool {
 
 // SessionID returns the currently active client session ID for this peer.
 func (pc *PeerContext) SessionID() uint64 {
+	pc.sessionMu.Lock()
+	defer pc.sessionMu.Unlock()
 	return pc.dedup.SessionID()
 }
 
@@ -141,6 +146,7 @@ func (pc *PeerContext) ActiveLaneCount() int64 {
 }
 
 func (pc *PeerContext) refreshActiveLaneCount() {
+	pc.sessionMu.Lock()
 	var n int64
 	for _, slot := range pc.lanes {
 		if slot.active.Load() != nil {
@@ -148,12 +154,14 @@ func (pc *PeerContext) refreshActiveLaneCount() {
 		}
 	}
 	pc.stats.ActiveLanes.Store(n)
+	pc.sessionMu.Unlock()
 	pc.engine.refreshServerTotalActiveLanes()
 }
 
 // Revoke immediately marks the peer revoked, cancels its background workers,
 // detaches all lane slots, and force-closes EVERY active and draining connection.
 func (pc *PeerContext) Revoke() {
+	pc.sessionMu.Lock()
 	pc.revoked.Store(true)
 	pc.cancel()
 
@@ -167,6 +175,7 @@ func (pc *PeerContext) Revoke() {
 		slot.health.OnDisconnected()
 	}
 
+	pc.sessionMu.Unlock()
 	pc.connsMu.Lock()
 	conns := make([]*laneConn, 0, len(pc.trackedConns))
 	for lc := range pc.trackedConns {
@@ -184,6 +193,9 @@ func (pc *PeerContext) Revoke() {
 // Wait stops and waits for all background goroutines owned by this PeerContext.
 func (pc *PeerContext) Wait() {
 	pc.wg.Wait()
+	for _, slot := range pc.lanes {
+		slot.discardQueued()
+	}
 }
 
 func (pc *PeerContext) trackConn(lc *laneConn) bool {
@@ -205,9 +217,6 @@ func (pc *PeerContext) untrackConn(lc *laneConn) {
 // AttachLane binds an authenticated server-side TransportConn to laneID and
 // sessionID, rejecting retired/stale sessions and performing atomic MBB swap.
 func (pc *PeerContext) AttachLane(laneID int, sessionID uint64, conn TransportConn) (*laneConn, *laneSlot, error) {
-	if pc.IsRevoked() {
-		return nil, nil, ErrPeerRevoked
-	}
 	if laneID < 0 || laneID >= len(pc.lanes) {
 		return nil, nil, fmt.Errorf("lane_id %d out of range [0..%d]", laneID, len(pc.lanes)-1)
 	}
@@ -215,69 +224,84 @@ func (pc *PeerContext) AttachLane(laneID int, sessionID uint64, conn TransportCo
 		return nil, nil, errors.New("zero session_id rejected")
 	}
 
-	var staleConns []*laneConn
+	slot := pc.lanes[laneID]
+	lc := newLaneConn(slot, pc.PeerID, sessionID, "", conn, pc.connectIP, RollTarget{})
+	if !pc.trackConn(lc) {
+		return nil, nil, ErrPeerRevoked
+	}
+	if err := pc.publish(lc); err != nil {
+		pc.untrackConn(lc)
+		return nil, nil, err
+	}
+	return lc, slot, nil
+}
 
+func (pc *PeerContext) publish(lc *laneConn) error {
+	slot, sessionID := lc.slot, lc.sessionID
+	var staleConns []*laneConn
+	layered := lc.pathID != 0
 	pc.sessionMu.Lock()
+	if pc.IsRevoked() || pc.ctx.Err() != nil {
+		pc.sessionMu.Unlock()
+		return ErrPeerRevoked
+	}
 	prevSession := pc.dedup.SessionID()
+	if (layered && (slot.candidate != lc || !lc.Verified())) || (prevSession == sessionID && pc.layered != layered) {
+		pc.sessionMu.Unlock()
+		return errors.New("conflicting lane or protocol")
+	}
+	if layered {
+		slot.candidate = nil
+	}
 	if prevSession != sessionID {
 		if !pc.dedup.RotateSession(sessionID) {
 			pc.sessionMu.Unlock()
 			pc.stats.StaleSessionDrops.Add(1)
 			pc.engine.stats.StaleSessionDrops.Add(1)
-			return nil, nil, fmt.Errorf("stale/retired session %x rejected for peer %q", sessionID, pc.PeerID)
+			return fmt.Errorf("stale/retired session %x rejected for peer %q", sessionID, pc.PeerID)
 		}
 		// Brand-new session (e.g. restarted client): detach all slots belonging to the previous session.
-		if prevSession != 0 {
-			if pc.flowPin != nil {
-				pc.flowPin.Reset()
+		pc.dormant.Store(false)
+		pc.layered = layered
+		pc.path = PathState{}
+		pc.previousPath = drainingPath{}
+		pc.sendPath.Store(0)
+		if pc.flowPin != nil {
+			pc.flowPin.Reset()
+		}
+		pc.datagramRoutes = datagramRoutes{}
+		for _, s := range pc.lanes {
+			if s.candidate != nil && s.candidate.sessionID != sessionID {
+				staleConns = append(staleConns, s.candidate)
+				s.candidate = nil
 			}
-			for _, s := range pc.lanes {
-				if old := s.active.Load(); old != nil && old.sessionID != sessionID {
-					if s.active.CompareAndSwap(old, nil) {
-						old.draining.Store(true)
-						s.health.OnDisconnected()
-						if s.shaper != nil {
-							s.shaper.SetDormant(true)
-						}
-						staleConns = append(staleConns, old)
-					}
+			if prevSession != 0 {
+				s.discardQueued()
+			}
+			s.queue.Store(&payloadQueue{sessionID: sessionID})
+			s.health.SetDormant(false, time.Now())
+			if old := s.active.Swap(nil); old != nil {
+				old.draining.Store(true)
+				s.health.OnDisconnected()
+				if s.shaper != nil {
+					s.shaper.SetDormant(true)
 				}
+				staleConns = append(staleConns, old)
 			}
 		}
+	}
+	lc.onWriteError = func() { pc.DetachLane(slot, lc) }
+	if old := slot.installLocked(lc, pc.dormant.Load()); old != nil {
+		staleConns = append(staleConns, old)
 	}
 	pc.sessionMu.Unlock()
-
-	slot := pc.lanes[laneID]
-	lc := newLaneConn(laneID, pc.PeerID, sessionID, "", conn, slot.ctrlPacker, pc.connectIP, RollTarget{})
-	if !pc.trackConn(lc) {
-		lc.Close()
-		return nil, nil, ErrPeerRevoked
-	}
-
-	if prev := slot.active.Swap(lc); prev != nil {
-		prev.draining.Store(true)
-	}
-	now := time.Now()
-	slot.health.OnConnected(now)
-	if slot.shaper != nil {
-		slot.shaper.SetDormant(pc.dormant.Load())
-	}
 	pc.refreshActiveLaneCount()
 
-	// Immediately measure lane RTT via 1 directed CtrlPing so RTT-aware coherent
-	// lane selection has real measured ewmaRTT within ~1 RTT of lane attach/roll.
-	if !pc.connectIP && !pc.dormant.Load() {
-		if seq, monoNs, ok := slot.health.TriggerProbe(now); ok {
-			_ = lc.sendControlNow(EncodeCtrlPing(seq, monoNs))
-		}
-	}
-
-	// Schedule bounded cleanup of superseded previous-session sockets (non-blocking).
 	for _, old := range staleConns {
 		go pc.engine.drainAndClose(pc.ctx, old)
 	}
 
-	return lc, slot, nil
+	return nil
 }
 
 // PickConnectIPLane selects an available lane slot for a pure RFC 9484 connect-ip
@@ -314,11 +338,7 @@ func (pc *PeerContext) PickConnectIPLane() (laneID int, sessionID uint64) {
 
 // DetachLane removes lc from slot if it is still the active connection.
 func (pc *PeerContext) DetachLane(slot *laneSlot, lc *laneConn) {
-	if slot.active.CompareAndSwap(lc, nil) {
-		slot.health.OnDisconnected()
-		if slot.shaper != nil {
-			slot.shaper.SetDormant(true)
-		}
+	if slot.disconnect(lc) {
 		pc.refreshActiveLaneCount()
 	}
 	lc.Close()
@@ -327,17 +347,27 @@ func (pc *PeerContext) DetachLane(slot *laneSlot, lc *laneConn) {
 
 // SetDormant updates peer-side dormant state (synced from client CtrlDormant).
 func (pc *PeerContext) SetDormant(dormant bool, now time.Time) {
+	pc.sessionMu.Lock()
+	defer pc.sessionMu.Unlock()
+	pc.setDormantLocked(dormant, now)
+}
+func (pc *PeerContext) setDormantLocked(dormant bool, now time.Time) {
 	pc.dormant.Store(dormant)
-	for _, slot := range pc.lanes {
-		slot.health.SetDormant(dormant, now)
-		if slot.shaper != nil {
-			if dormant || slot.active.Load() == nil {
-				slot.shaper.SetDormant(true)
-			} else {
-				slot.shaper.SetDormant(false)
-			}
-		}
+	pc.refreshLocked(now)
+}
+
+func (pc *PeerContext) validSource(pkt []byte) bool {
+	// Enforce strict IPv4 source-IP anti-spoofing: PeerConfig assigns a dedicated
+	// IPv4 address per peer, so any non-IPv4 (including IPv6), malformed, or
+	// mismatched srcIP packet is unconditionally dropped and counted as SpoofDrops.
+	srcIP, _, ok := ExtractIPv4SrcDst(pkt)
+	if !ok || srcIP != pc.AssignedIP {
+		pc.stats.SpoofDrops.Add(1)
+		pc.engine.stats.SpoofDrops.Add(1)
+		return false
 	}
+
+	return true
 }
 
 // ValidateAndDeliverInbound enforces session isolation, dual-send deduplication,
@@ -347,55 +377,51 @@ func (pc *PeerContext) ValidateAndDeliverInbound(lc *laneConn, item DecodedItem)
 		return
 	}
 
-	// Non-connect-ip sessions enforce strict sessionID isolation so delayed or
-	// hijacked frames from superseded client sessions cannot inject or pollute dedup.
-	if !lc.connectIPMode {
-		if item.SubType == SubDualIP {
-			outcome := pc.dedup.Check(lc.sessionID, item.DedupID)
-			switch outcome {
-			case DedupStaleSession:
-				pc.stats.StaleSessionDrops.Add(1)
-				pc.engine.stats.StaleSessionDrops.Add(1)
-				return
-			case DedupDuplicate:
-				pc.stats.DedupHits.Add(1)
-				pc.engine.stats.DedupHits.Add(1)
-				return
-			}
-		} else {
-			if !pc.dedup.AcceptsSession(lc.sessionID) {
-				pc.stats.StaleSessionDrops.Add(1)
-				pc.engine.stats.StaleSessionDrops.Add(1)
-				return
-			}
-		}
-	}
-
 	pkt := item.Data
 	if len(pkt) == 0 {
 		return
 	}
 
-	// Enforce strict IPv4 source-IP anti-spoofing: PeerConfig assigns a dedicated
-	// IPv4 address per peer, so any non-IPv4 (including IPv6), malformed, or
-	// mismatched srcIP packet is unconditionally dropped and counted as SpoofDrops.
-	srcIP, _, ok := ExtractIPv4SrcDst(pkt)
-	if !ok || srcIP != pc.AssignedIP {
-		pc.stats.SpoofDrops.Add(1)
-		pc.engine.stats.SpoofDrops.Add(1)
+	if !pc.validSource(pkt) {
 		return
 	}
 
-	if pc.dormant.Load() {
-		pc.SetDormant(false, time.Now())
+	pc.sessionMu.Lock()
+	if pc.IsRevoked() {
+		pc.sessionMu.Unlock()
+		return
 	}
-
-	if len(pc.lanes) > 1 && pc.flowPin != nil {
-		if meta := ParseAndClassify(pkt); meta.Proto == ProtoTCP {
-			pc.flowPin.ObserveInboundWithDual(meta.SymFlowHash, lc.laneID, len(pkt), meta.IsTCPSYN, item.SubType == SubDualIP, time.Now(), pc.lanes)
+	if pc.layered && (pc.path.ActivePathID == 0 || !lc.canReceive(pc.path, pc.previousPath)) {
+		pc.sessionMu.Unlock()
+		return
+	}
+	outcome := DedupAccept
+	if !lc.connectIPMode && item.SubType == SubDualIP {
+		outcome = pc.dedup.Check(lc.sessionID, item.DedupID)
+	} else if !pc.dedup.AcceptsSession(lc.sessionID) {
+		outcome = DedupStaleSession
+	}
+	switch outcome {
+	case DedupDuplicate:
+		pc.sessionMu.Unlock()
+		pc.stats.DedupHits.Add(1)
+		pc.engine.stats.DedupHits.Add(1)
+		return
+	case DedupStaleSession:
+		pc.sessionMu.Unlock()
+		pc.stats.StaleSessionDrops.Add(1)
+		pc.engine.stats.StaleSessionDrops.Add(1)
+		return
+	}
+	v := pc.viewLocked()
+	if s := v.lane(lc.laneID); s != nil && s.current(lc) {
+		if pc.dormant.Load() {
+			pc.setDormantLocked(false, time.Now())
 		}
-	}
 
+		v.learn(pc.lanes, pc.flowPin, &pc.udp, lc, ParseAndClassify(pkt), len(pkt), item.SubType == SubDualIP, time.Now())
+	}
+	pc.sessionMu.Unlock()
 	if _, err := pc.engine.tun.WritePacket(pkt); err != nil {
 		return
 	}
@@ -408,13 +434,15 @@ func (pc *PeerContext) ValidateAndDeliverInbound(lc *laneConn, item DecodedItem)
 // RouteOutboundPacket schedules a server TUN packet strictly onto this peer's
 // isolated lane pool.
 func (pc *PeerContext) RouteOutboundPacket(pkt []byte) {
-	if pc.IsRevoked() {
+	pc.sessionMu.Lock()
+	defer pc.sessionMu.Unlock()
+	if pc.IsRevoked() || (pc.layered && pc.path.ActivePathID == 0) {
 		return
 	}
 	now := time.Now()
 	if pc.dormant.Load() {
 		// Server-initiated outbound packet wakes peer-side dormant state immediately.
-		pc.SetDormant(false, now)
+		pc.setDormantLocked(false, now)
 	}
 
 	if HasECT(pkt) {
@@ -428,225 +456,52 @@ func (pc *PeerContext) RouteOutboundPacket(pkt []byte) {
 	pc.engine.stats.TxPackets.Add(1)
 	pc.engine.stats.TxBytes.Add(uint64(len(pkt)))
 
-	// Bidirectional handshake-phase coherent lane pinning for multi-lane TCP flows:
-	// keeps SYN-ACK, ServerHello+Cert, Finished, and initial HTTP response locked
-	// onto the winning fast lane with 0ms immediate flush.
-	if meta.Proto == ProtoTCP && len(pc.lanes) > 1 && pc.flowPin != nil {
-		if pinnedSlot, inHandshake := pc.flowPin.PickOrPin(
-			meta.SymFlowHash, len(pkt), meta.IsTCPSYN, meta.IsTCPFINRST, now, pc.lanes,
-		); inHandshake && pinnedSlot != nil {
-			if meta.IsDual && !pc.connectIP {
-				dedupID := uint16(pc.dedupSeq.Add(1))
-				pc.stats.DualCandidates.Add(1)
-				pc.engine.stats.DualCandidates.Add(1)
-
-				if pc.enqueueOnSlot(pinnedSlot, outboundPacket{
-					subType:    SubDualIP,
-					dedupID:    dedupID,
-					data:       pkt,
-					enqueuedAt: now,
-					immediate:  true,
-				}, false) {
-					pc.stats.DualCopiesSent.Add(1)
-					pc.engine.stats.DualCopiesSent.Add(1)
-				}
-
-				if altSlot := selectAltHealthyLane(pc.lanes, pinnedSlot, meta.SymFlowHash); altSlot != nil {
-					pktCopy := make([]byte, len(pkt))
-					copy(pktCopy, pkt)
-					if pc.enqueueOnSlot(altSlot, outboundPacket{
-						subType:    SubDualIP,
-						dedupID:    dedupID,
-						data:       pktCopy,
-						enqueuedAt: now,
-						immediate:  true,
-					}, false) {
-						pc.stats.DualCopiesSent.Add(1)
-						pc.engine.stats.DualCopiesSent.Add(1)
-					}
-				}
-				return
-			}
-
-			pc.enqueueOnSlot(pinnedSlot, outboundPacket{
-				subType:    SubIPComplete,
-				data:       pkt,
-				enqueuedAt: now,
-				immediate:  true,
-			}, pinnedSlot.isBulk)
-			return
-		}
-	}
-
-	// Pure RFC 9484 connect-ip mode: no SubDualIP wrapper, raw complete IP packets only.
-	if pc.connectIP {
-		if meta.IsExpress {
-			pc.enqueueExpress(outboundPacket{
-				subType:    SubIPComplete,
-				data:       pkt,
-				enqueuedAt: now,
-				immediate:  true,
-			})
-			return
-		}
-		var slot *laneSlot
-		if meta.Proto == ProtoTCP && pc.flowPin != nil {
-			slot = pc.flowPin.GraduatedBulkLane(meta.SymFlowHash, now, pc.lanes)
-		}
-		if slot == nil {
-			slot = pickBulkLaneForFlow(pc.lanes, meta.FlowHash)
-		}
-		pc.enqueueBulk(slot, pkt, now)
-		return
-	}
-
-	if meta.IsDual {
-		dedupID := uint16(pc.dedupSeq.Add(1))
+	v := pc.viewLocked()
+	slot, immediate := v.choose(pc.lanes, pc.flowPin, &pc.datagramRoutes, meta, len(pkt), now)
+	item := outboundPacket{epoch: v.epoch(), subType: SubIPComplete, data: pkt, enqueuedAt: now, immediate: immediate}
+	if slot != nil && meta.IsDual && !pc.connectIP && canDualSend(pc.cfg.TFC.Profile, pc.cfg.TFC.packCap(), len(pkt)) {
+		item.subType = SubDualIP
+		item.dedupID = uint16(pc.dedupSeq.Add(1))
+		sent := enqueueDual(v, slot, meta.SymFlowHash, item, pc.enqueueOnSlot)
 		pc.stats.DualCandidates.Add(1)
+		pc.stats.DualCopiesSent.Add(sent)
 		pc.engine.stats.DualCandidates.Add(1)
-
-		if pc.enqueueExpress(outboundPacket{
-			subType:    SubDualIP,
-			dedupID:    dedupID,
-			data:       pkt,
-			enqueuedAt: now,
-			immediate:  true,
-		}) {
-			pc.stats.DualCopiesSent.Add(1)
-			pc.engine.stats.DualCopiesSent.Add(1)
-		}
-
-		if len(pc.lanes) > 1 {
-			if bulkSlot := pickHealthyBulkLane(pc.lanes, meta.FlowHash); bulkSlot != nil {
-				pktCopy := make([]byte, len(pkt))
-				copy(pktCopy, pkt)
-				select {
-				case bulkSlot.sendCh <- outboundPacket{
-					subType:    SubDualIP,
-					dedupID:    dedupID,
-					data:       pktCopy,
-					enqueuedAt: now,
-					immediate:  true,
-				}:
-					pc.stats.DualCopiesSent.Add(1)
-					pc.engine.stats.DualCopiesSent.Add(1)
-					pc.engine.stats.BulkTxPackets.Add(1)
-				default:
-				}
-			}
-		}
+		pc.engine.stats.DualCopiesSent.Add(sent)
 		return
 	}
-
-	if meta.IsExpress {
-		pc.enqueueExpress(outboundPacket{
-			subType:    SubIPComplete,
-			data:       pkt,
-			enqueuedAt: now,
-			immediate:  true,
-		})
-		return
-	}
-
-	var slot *laneSlot
-	if meta.Proto == ProtoTCP && pc.flowPin != nil {
-		slot = pc.flowPin.GraduatedBulkLane(meta.SymFlowHash, now, pc.lanes)
-	}
-	if slot == nil {
-		slot = pickBulkLaneForFlow(pc.lanes, meta.FlowHash)
-	}
-	pc.enqueueBulk(slot, pkt, now)
+	pc.enqueueOnSlot(slot, item)
 }
 
-func (pc *PeerContext) enqueueOnSlot(slot *laneSlot, item outboundPacket, allowECN bool) bool {
+func (pc *PeerContext) enqueueOnSlot(slot *laneSlot, item outboundPacket) bool {
 	if slot == nil {
 		pc.stats.NoHealthyConnDrops.Add(1)
 		pc.engine.stats.NoHealthyConnDrops.Add(1)
 		return false
 	}
 	marked := false
-	if allowECN && slot.isBulk && len(slot.sendCh) >= pc.cfg.BulkECNThreshold {
+	if slot.bulkRole(item.epoch.PathID) && slot.congested(pc.cfg) {
 		marked = MarkECNCE(item.data)
 	}
-	select {
-	case slot.sendCh <- item:
+	if slot.enqueue(item) {
 		if marked {
 			pc.stats.ECNMarked.Add(1)
 			pc.engine.stats.ECNMarked.Add(1)
 		}
-		if slot.isBulk {
+		if slot.bulkRole(item.epoch.PathID) {
 			pc.engine.stats.BulkTxPackets.Add(1)
 		} else {
 			pc.engine.stats.Lane0TxPackets.Add(1)
 		}
 		return true
-	default:
-		if slot.isBulk {
-			pc.stats.BulkDrops.Add(1)
-			pc.engine.stats.BulkDrops.Add(1)
-		} else {
-			pc.stats.Lane0Drops.Add(1)
-			pc.engine.stats.Lane0Drops.Add(1)
-		}
-		return false
 	}
-}
-
-func (pc *PeerContext) enqueueExpress(item outboundPacket) bool {
-	slot := pickExpressLane(pc.lanes)
-	if slot == nil {
-		pc.stats.NoHealthyConnDrops.Add(1)
-		pc.engine.stats.NoHealthyConnDrops.Add(1)
-		return false
-	}
-	select {
-	case slot.sendCh <- item:
-		pc.engine.stats.Lane0TxPackets.Add(1)
-		return true
-	default:
+	if slot.bulkRole(item.epoch.PathID) {
+		pc.stats.BulkDrops.Add(1)
+		pc.engine.stats.BulkDrops.Add(1)
+	} else {
 		pc.stats.Lane0Drops.Add(1)
 		pc.engine.stats.Lane0Drops.Add(1)
-		return false
 	}
-}
-
-func (pc *PeerContext) enqueueBulk(slot *laneSlot, pkt []byte, now time.Time) {
-	if slot == nil || !slot.isHealthyForSend() {
-		// Fall back to any healthy lane (including Lane 0 during keep_lane0 server wake).
-		if fallback := pickAnyHealthyLane(pc.lanes, 0); fallback != nil {
-			slot = fallback
-		} else {
-			pc.stats.NoHealthyConnDrops.Add(1)
-			pc.engine.stats.NoHealthyConnDrops.Add(1)
-			return
-		}
-	}
-
-	qLen := len(slot.sendCh)
-	if qLen >= cap(slot.sendCh) {
-		pc.stats.BulkDrops.Add(1)
-		pc.engine.stats.BulkDrops.Add(1)
-		return
-	}
-	marked := false
-	if qLen >= pc.cfg.BulkECNThreshold {
-		marked = MarkECNCE(pkt)
-	}
-	select {
-	case slot.sendCh <- outboundPacket{
-		subType:    SubIPComplete,
-		data:       pkt,
-		enqueuedAt: now,
-	}:
-		if marked {
-			pc.stats.ECNMarked.Add(1)
-			pc.engine.stats.ECNMarked.Add(1)
-		}
-		pc.engine.stats.BulkTxPackets.Add(1)
-	default:
-		pc.stats.BulkDrops.Add(1)
-		pc.engine.stats.BulkDrops.Add(1)
-	}
+	return false
 }
 
 func (pc *PeerContext) laneWriteLoop(slot *laneSlot) {
@@ -655,10 +510,13 @@ func (pc *PeerContext) laneWriteLoop(slot *laneSlot) {
 		case <-pc.ctx.Done():
 			return
 		case pkt := <-slot.sendCh:
-			slot.health.RecordSojourn(time.Since(pkt.enqueuedAt))
+			if pkt.owner != slot.queue.Load() {
+				pkt.release()
+				continue
+			}
 			lc := slot.active.Load()
-			if lc == nil || !slot.isHealthyForSend() {
-				if !failoverPacketAcrossLanes(pc.lanes, slot, pkt) {
+			if lc == nil || !slot.accepts(pkt) {
+				if !failoverPacketAcrossLanes(pc.lanes, slot, pkt, pc.enqueueOnSlot) {
 					pc.stats.NoHealthyConnDrops.Add(1)
 					pc.engine.stats.NoHealthyConnDrops.Add(1)
 				}
@@ -666,53 +524,35 @@ func (pc *PeerContext) laneWriteLoop(slot *laneSlot) {
 			}
 
 			if pc.connectIP {
-				n, err := lc.writeBlock(pkt.data)
+				if pkt.owner != slot.queue.Load() {
+					pkt.release()
+					continue
+				}
+				_, n, err := lc.writeOnSlot(shapedBlock{data: pkt.data, owner: pkt.owner, epoch: pkt.epoch, items: []queuedItem{pkt.queued()}, starts: []time.Time{pkt.enqueuedAt}})
+				pkt.release()
 				if err != nil {
 					pc.engine.stats.FramingErrors.Add(1)
-					pc.DetachLane(slot, lc)
-					if !failoverPacketAcrossLanes(pc.lanes, slot, pkt) {
-						pc.stats.NoHealthyConnDrops.Add(1)
-						pc.engine.stats.NoHealthyConnDrops.Add(1)
-					}
 					continue
 				}
 				slot.txBytes.Add(int64(n))
-				slot.health.OnTx(time.Now())
 				continue
 			}
 
-			item := TFCItem{
-				SubType:   pkt.subType,
-				DedupID:   pkt.dedupID,
-				Data:      pkt.data,
-				Immediate: pkt.immediate,
-			}
-			if err := slot.shaper.EnqueueBlocking(pc.ctx, item); err != nil {
+			item := pkt.queued()
+			if err := slot.shaper.enqueue(pc.ctx, item); err != nil {
+				pkt.release()
 				return
 			}
 		}
 	}
 }
 
-func (pc *PeerContext) emitShapedBlock(slot *laneSlot, block []byte) error {
-	lc, drop := slot.selectTxConnForBlock(block)
-	if drop || lc == nil {
-		return nil
+func (pc *PeerContext) emitShapedBlock(slot *laneSlot, b shapedBlock) error {
+	lc, n, err := slot.emitBlock(b, pc.lanes, pc.enqueueOnSlot, pc.engine.stats)
+	if err != nil && pc.ctx.Err() == nil && !lc.draining.Load() {
+		pc.engine.stats.FramingErrors.Add(1)
 	}
-	n, err := lc.writeBlock(block)
-	if err != nil {
-		slot.onTxBlockWriteFailed(block)
-		if pc.ctx.Err() == nil && !lc.draining.Load() {
-			pc.engine.stats.FramingErrors.Add(1)
-		}
-		pc.DetachLane(slot, lc)
-		return nil
-	}
-	slot.onTxBlockWritten(lc, block)
 	slot.txBytes.Add(int64(n))
-	if blockContainsDataSubEntry(block) {
-		slot.health.OnTx(time.Now())
-	}
 	return nil
 }
 
@@ -727,20 +567,10 @@ func (pc *PeerContext) healthLoop() {
 			return
 		case now := <-ticker.C:
 			for _, slot := range pc.lanes {
-				lc := slot.active.Load()
-				if lc == nil {
-					continue
-				}
-				act := slot.health.Evaluate(now)
-				if act.SendPing {
-					if err := lc.sendControlNow(EncodeCtrlPing(act.PingSeq, act.PingMonoNs)); err != nil {
-						pc.DetachLane(slot, lc)
-						continue
-					}
-				}
+				lc, act := slot.evaluate(now)
 				if act.State == LaneBlackholed && act.StateChanged {
 					pc.engine.stats.BlackholeDetections.Add(1)
-					pc.DetachLane(slot, lc)
+					go pc.DetachLane(slot, lc)
 				}
 			}
 		}
@@ -834,8 +664,16 @@ func (pt *PeerTable) Start(ctx context.Context) error {
 }
 
 func (pt *PeerTable) ensureActivePeer(rec PeerRecord) error {
+	var old *PeerContext
 	pt.mu.Lock()
-	defer pt.mu.Unlock()
+	defer func() {
+		pt.mu.Unlock()
+		// Revoke closes sockets and refreshes the table-wide active count.
+		if old != nil {
+			old.Revoke()
+			old.Wait()
+		}
+	}()
 
 	if pt.parentCtx == nil {
 		return nil
@@ -843,15 +681,13 @@ func (pt *PeerTable) ensureActivePeer(rec PeerRecord) error {
 	if existing, ok := pt.byPeerID[rec.ID]; ok && !existing.IsRevoked() && existing.AssignedIP == rec.AssignedIP {
 		return nil
 	}
-	// If peer was previously revoked or changed IP, replace its context cleanly.
-	if old, ok := pt.byPeerID[rec.ID]; ok {
-		delete(pt.byTunIP, old.AssignedIP)
-		old.Revoke()
-	}
-
 	pc, err := newPeerContext(pt.parentCtx, pt.engine, rec)
 	if err != nil {
 		return err
+	}
+	old = pt.byPeerID[rec.ID]
+	if old != nil && pt.byTunIP[old.AssignedIP] == old {
+		delete(pt.byTunIP, old.AssignedIP)
 	}
 	pt.byPeerID[rec.ID] = pc
 	pt.byTunIP[rec.AssignedIP] = pc
@@ -906,6 +742,7 @@ func (pt *PeerTable) RevokePeer(peerID string) bool {
 		return false
 	}
 	pc.Revoke()
+	pc.Wait()
 	return true
 }
 

@@ -35,8 +35,6 @@ func tuneTCPPlatform(tc *net.TCPConn, cfg SocketTuneConfig) {
 		// 1. TCP_NODELAY = 1
 		_ = unix.SetsockoptInt(ifd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
 
-		// 2. TCP_NOTSENT_LOWAT: ONLY lock 16 KiB when TotalLanes > 1 && LaneID == 0;
-		//    single-lane mode (TotalLanes == 1) and bulk lanes use configured NotsentLowat.
 		lowat := cfg.EffectiveNotsentLowat()
 		_ = unix.SetsockoptInt(ifd, unix.IPPROTO_TCP, linuxTCPNotsentLowat, lowat)
 
@@ -51,7 +49,7 @@ func tuneTCPPlatform(tc *net.TCPConn, cfg SocketTuneConfig) {
 		_ = unix.SetsockoptInt(ifd, unix.IPPROTO_TCP, unix.TCP_KEEPINTVL, 10)
 		_ = unix.SetsockoptInt(ifd, unix.IPPROTO_TCP, unix.TCP_KEEPCNT, 3)
 
-		// 5. TCP_CONGESTION: Lane 0 strictly BBR; Bulk lanes 1..N BBR or optional Brutal.
+		// 5. TCP_CONGESTION: Express strictly BBR; Bulk lanes BBR or optional Brutal.
 		cc := cfg.EffectiveCC()
 		if err := unix.SetsockoptString(ifd, unix.IPPROTO_TCP, unix.TCP_CONGESTION, cc); err != nil {
 			if cc == "brutal" {
@@ -62,7 +60,7 @@ func tuneTCPPlatform(tc *net.TCPConn, cfg SocketTuneConfig) {
 		}
 
 		// 6. If tcp_brutal succeeded on a bulk lane and target Mbps > 0, pass packed 12-byte params.
-		if cc == "brutal" && cfg.LaneID > 0 && cfg.BrutalMbps > 0 {
+		if cc == "brutal" && !cfg.express() && cfg.BrutalMbps > 0 {
 			rateBytesPerSec := uint64(cfg.BrutalMbps) * 125000 // Mbps -> bytes/sec
 			gain := cfg.BrutalCwndGain
 			if gain == 0 {

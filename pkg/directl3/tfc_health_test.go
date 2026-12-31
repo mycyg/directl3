@@ -1090,6 +1090,7 @@ func TestHealthNegativeControlsZeroFalseKills(t *testing.T) {
 		for i := 0; i < 32; i++ {
 			h.RecordSojourn(180 * time.Millisecond)
 		}
+		h.Evaluate(t0)
 		if h.SojournP95Ms() < 150.0 {
 			t.Fatalf("expected sojourn p95 >= 150ms, got %.2f", h.SojournP95Ms())
 		}
@@ -1101,6 +1102,7 @@ func TestHealthNegativeControlsZeroFalseKills(t *testing.T) {
 		for i := 0; i < cfg.SojournWindowSize; i++ {
 			h.RecordSojourn(20 * time.Millisecond)
 		}
+		h.Evaluate(t0)
 		if h.State() != LaneHealthy {
 			t.Fatalf("expected recovery to LaneHealthy after sojourn eased, got %v", h.State())
 		}
